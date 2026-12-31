@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pulse 输入测试区</title>
+<style>
+body{margin:4vh auto;padding:0 5%;max-width:960px;background:#f3f6fa;color:#182b41;font:16px/1.6 system-ui}
+header{display:flex;align-items:center;justify-content:space-between}
+h1{font-size:24px}button{font:inherit;background:#174889;color:white;border:0;padding:8px 18px;border-radius:9px}
+#pad{background:white;border:2px dashed #8298af;border-radius:16px;text-align:center;padding:6vh 10px;user-select:none}
+#pad:focus{outline:3px solid #087864;background:#ebfbf5}
+pre{overflow:auto;font:15px/1.6 Consolas,monospace;margin:8px 0}
+#log{height:29vh;background:#14263c;color:#eef6ff;padding:14px;border-radius:12px}
+</style>
+<header><h1>Pulse 输入测试区</h1><button id="reset">清零并聚焦</button></header>
+<p>将指针放在框内。绿色表示已聚焦。仅在本页内存记录框内事件，请勿输入隐私信息。</p>
+<div id="pad" tabindex="0"><strong id="state">请先清零并聚焦</strong><br>
+<span id="pos">移动鼠标查看页面坐标</span></div>
+<pre id="counts"></pre>
+最近 200 条，最新在上方。时间单位为 ms，间隔按同键两次按下计算。
+<pre id="log"></pre>
+<script>
+const byId = id => document.getElementById(id)
+const pad = byId('pad'), rows = new Map(), historyLines = []
+let start = performance.now(), pending = false
+function render(){
+  pending = false
+  byId('counts').textContent = ['按键 / 按下 / 释放 / 自动重复',
+    ...Array.from(rows, ([key,r]) => [key,r.down,r.up,r.repeat].join('  /  '))].join('\n')
+  byId('log').textContent = historyLines.join('\n')
+}
+function record(t, msg){
+  historyLines.unshift((t-start).toFixed(1).padStart(10)+'   '+msg)
+  historyLines.length = Math.min(historyLines.length,200)
+  if(!pending){ pending=true; requestAnimationFrame(render) }
+}
+function input(e){
+  e.preventDefault()
+  const t=e.timeStamp, key=e.code || ['左键','中键','右键','侧键1','侧键2'][e.button] || '其他'
+  const r=rows.get(key) || {down:0,up:0,repeat:0}
+  rows.set(key,r)
+  let msg=key
+  if(e.repeat){ r.repeat++; msg+=' 自动重复' }
+  else if(e.type.endsWith('down')){
+    r.down++; msg+=' 按下'
+    if(r.last!=null) msg+='  间隔 '+(t-r.last).toFixed(1)
+    r.last=r.held=t
+  }else{
+    r.up++; msg+=' 释放'
+    if(r.held!=null) msg+='  持续 '+(t-r.held).toFixed(1)
+    r.held=null
+  }
+  record(t,msg)
+}
+for(const type of ['keydown','keyup','mousedown','mouseup']) pad.addEventListener(type,input)
+for(const type of ['contextmenu','auxclick']) pad.addEventListener(type,e=>e.preventDefault())
+pad.onmousemove=e=>byId('pos').textContent='页面坐标 '+e.clientX+' , '+e.clientY
+pad.onwheel=e=>{ e.preventDefault(); record(e.timeStamp,'滚轮 deltaY = '+e.deltaY) }
+pad.ondblclick=e=>record(e.timeStamp,'双击')
+pad.onfocus=()=>byId('state').textContent='已聚焦 · 可触发测试'
+pad.onblur=()=>byId('state').textContent='已失焦'
+byId('reset').onclick=()=>{
+  rows.clear(); historyLines.length=0; start=performance.now(); render(); pad.focus()
+}
+render()
+</script>
+</html>

@@ -164,6 +164,28 @@ impl Drop for Hooks {
 mod tests {
     use super::*;
     #[test]
+    fn side_toggle_and_keyboard_hold_only_trigger_on_edges() {
+        for key in [5, 6, 119] {
+            for hold in [false, true] {
+                let mut state = Edges::default();
+                state.watched.insert(key);
+                state.triggers.insert(key, (2, hold));
+                for down in [true, true, false, false] {
+                    state.edge(key, down);
+                }
+                assert!(state.down.is_empty());
+                if hold {
+                    assert!(matches!(
+                        state.pending.as_slice(),
+                        [Control::Toggle(2), Control::Release(2)]
+                    ));
+                } else {
+                    assert!(matches!(state.pending.as_slice(), [Control::Toggle(2)]));
+                }
+            }
+        }
+    }
+    #[test]
     fn filters_repeat_and_releases() {
         let mut s = Edges::default();
         s.triggers.insert(5, (1, true));

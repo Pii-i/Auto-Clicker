@@ -38,6 +38,7 @@ use crate::workspace::{Workspace, hotkey};
 pub mod capture;
 pub mod hooks;
 pub mod targets;
+pub mod timer;
 pub mod tray;
 use pulse::domain::Modifier;
 pub enum Control {

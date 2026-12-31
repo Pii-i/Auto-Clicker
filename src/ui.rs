@@ -5,6 +5,8 @@ use crate::workspace::{self, Workspace, hotkey, key_name};
 use eframe::egui::{self, Button, Color32 as C, Frame, RichText as Text, Ui};
 use pulse::domain::{Hotkey, Key, Modifier};
 use std::time::{Duration, Instant};
+#[cfg(test)]
+mod tests;
 
 const BLUE: C = C::from_rgb(136, 184, 255);
 const MUTED: C = C::from_rgb(161, 175, 198);
@@ -143,10 +145,13 @@ impl App {
         }
     }
     fn new() -> Self {
+        Self::from_path(workspace::path())
+    }
+    fn from_path(path: Option<std::path::PathBuf>) -> Self {
         let mut saved = "本地工作区".to_owned();
         let mut readonly = false;
-        let cfg = match workspace::path() {
-            Some(p) if p.exists() => match workspace::load(&p) {
+        let cfg = match &path {
+            Some(p) if p.exists() => match workspace::load(p) {
                 Ok(w) => {
                     saved = "已加载".into();
                     w
@@ -163,8 +168,8 @@ impl App {
         let (report, results) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             while let Ok(Some(data)) = queue.recv() {
-                let result = match workspace::path() {
-                    Some(p) => match workspace::save(&p, &data) {
+                let result = match &path {
+                    Some(p) => match workspace::save(p, &data) {
                         Ok(()) => "已自动保存".into(),
                         Err(e) => format!("保存失败 {e}"),
                     },
@@ -428,6 +433,7 @@ impl eframe::App for App {
                             });
                             ui.separator();
                             egui::ScrollArea::vertical()
+                                .id_salt("task-list")
                                 .max_height(273.)
                                 .show(ui, |ui| {
                                     for (i, t) in self.cfg.tasks.iter().enumerate() {
@@ -547,6 +553,7 @@ impl eframe::App for App {
                                     label(ui, "还没有事件。启用热键后会在这里显示任务状态和异常。")
                                 }
                                 egui::ScrollArea::vertical()
+                                    .id_salt("run-log")
                                     .max_height(392.)
                                     .show(ui, |ui| {
                                         for line in self.status.logs.iter().rev() {

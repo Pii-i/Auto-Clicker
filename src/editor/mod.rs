@@ -550,3 +550,6 @@ mod tests {
         assert_eq!(w.tasks[0].plan.count, Some(10));
     }
 }
+
+#[cfg(test)]
+mod acceptance;

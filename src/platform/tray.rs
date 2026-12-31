@@ -61,6 +61,21 @@ fn restore(h: HWND) {
         let _ = SetForegroundWindow(h);
     }
 }
+fn should_hide(command: usize) -> bool {
+    (command as u32 & 0xfff0) == SC_MINIMIZE && HIDE.get() && available()
+}
+
+fn dispatch(command: i32, show: impl FnOnce(), close: impl FnOnce()) {
+    if matches!(command, 2 | 3) {
+        STOP.store(true, Ordering::Release);
+    }
+    if matches!(command, 1 | 3) {
+        show();
+    }
+    if command == 3 {
+        close();
+    }
+}
 fn menu(h: HWND) {
     // 菜单只在回调内使用，关闭后立即释放。
     unsafe {
@@ -71,16 +86,15 @@ fn menu(h: HWND) {
         let mut p = POINT::default();
         if GetCursorPos(&mut p).is_ok() {
             let _ = SetForegroundWindow(h);
-            match TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0 {
-                1 => restore(h),
-                2 => STOP.store(true, Ordering::Release),
-                3 => {
-                    STOP.store(true, Ordering::Release);
-                    restore(h);
+            let command =
+                TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0;
+            dispatch(
+                command,
+                || restore(h),
+                || {
                     let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-                _ => {}
-            }
+                },
+            );
         }
         let _ = DestroyMenu(m);
     }
@@ -106,8 +120,7 @@ unsafe extern "system" fn callback(
             }
             return LRESULT(0);
         }
-        if msg == WM_SYSCOMMAND && (w.0 as u32 & 0xfff0) == SC_MINIMIZE && HIDE.get() && available()
-        {
+        if msg == WM_SYSCOMMAND && should_hide(w.0) {
             let _ = ShowWindow(h, SW_HIDE);
             return LRESULT(0);
         }
@@ -123,5 +136,48 @@ unsafe extern "system" fn callback(
             INSTALLED.set(false);
         }
         DefSubclassProc(h, msg, w, l)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimize_only_when_restore_is_available() {
+        let cmd = SC_MINIMIZE as usize;
+        minimize(true);
+        assert!(!should_hide(cmd));
+        INSTALLED.set(true);
+        assert!(should_hide(cmd | 1));
+        assert!(!should_hide(SC_CLOSE as usize));
+        minimize(false);
+        assert!(!should_hide(cmd));
+        INSTALLED.set(false);
+    }
+
+    #[test]
+    fn menu_show_stop_and_exit() {
+        for (cmd, expected) in [
+            (0, (false, false, false)),
+            (1, (true, false, false)),
+            (2, (false, true, false)),
+            (3, (true, true, true)),
+        ] {
+            let mut shown = false;
+            let mut closed = false;
+            dispatch(
+                cmd,
+                || shown = true,
+                || {
+                    assert!(STOP.load(Ordering::Acquire));
+                    closed = true;
+                },
+            );
+            assert_eq!(
+                (shown, STOP.swap(false, Ordering::AcqRel), closed),
+                expected
+            );
+        }
     }
 }

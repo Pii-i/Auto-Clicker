@@ -172,6 +172,38 @@ impl Budget {
     }
 }
 
+// 只豁免本线程已发送且尚未释放的键。物理按键仍由 ready_with 检查。
+fn held_keys(cfg: &Workspace, runs: &[Option<Active>]) -> HashSet<pulse::domain::Key> {
+    let mut held = HashSet::new();
+    for (entry, run) in cfg.tasks.iter().zip(runs) {
+        let Some(active) = run else { continue };
+        if active.clicks.held() {
+            held.insert(entry.plan.button);
+        }
+        if let Some(cursor) = &active.sequence {
+            held.extend(&cursor.held);
+        }
+    }
+    held
+}
+
+fn wait_for_stop(
+    rx: &Receiver<()>,
+    delay: Duration,
+    timer: Option<&crate::platform::timer::Timer>,
+) -> bool {
+    if rx.try_recv() != Err(mpsc::TryRecvError::Empty) {
+        return true;
+    }
+    if delay.is_zero() {
+        return false;
+    }
+    if timer.is_some_and(|t| t.wait(delay)) {
+        return rx.try_recv() != Err(mpsc::TryRecvError::Empty);
+    }
+    rx.recv_timeout(delay) != Err(RecvTimeoutError::Timeout)
+}
+
 fn run(
     cfg: &Workspace,
     rx: Receiver<()>,
@@ -208,6 +240,7 @@ fn run(
     let mut backend = NativeInput;
     let mut budget = Budget::default();
     let mut global = false;
+    let timer = crate::platform::timer::Timer::new();
     let mut delay = Duration::ZERO;
     let mut last = Duration::ZERO;
     let mut refresh = Duration::ZERO;
@@ -217,9 +250,9 @@ fn run(
     report(status);
     let result = (|| {
         loop {
-            if rx.recv_timeout(delay) != Err(RecvTimeoutError::Timeout)
-                || crate::platform::tray::STOP.load(std::sync::atomic::Ordering::Acquire)
-            {
+            let active = !global && runs.iter().flatten().any(|a| !a.focus_pause);
+            let stopped = wait_for_stop(&rx, delay, timer.as_ref().filter(|_| active));
+            if stopped || crate::platform::tray::STOP.load(std::sync::atomic::Ordering::Acquire) {
                 return "已全部停止，热键已释放".into();
             }
             let now = clock.now();
@@ -289,9 +322,10 @@ fn run(
                         }
                         let entry = &cfg.tasks[i];
                         let plan = entry.timing();
-                        let Some(window) = Target::current().filter(|w| {
-                            ready(i, *w, &HashSet::new()) && w.matches(entry.target.as_ref())
-                        }) else {
+                        let owned = held_keys(cfg, &runs);
+                        let Some(window) = Target::current()
+                            .filter(|w| ready(i, *w, &owned) && w.matches(entry.target.as_ref()))
+                        else {
                             status.message =
                                 format!("{} 未启动，请检查绑定、前台窗口和按键状态", entry.name);
                             status.log(now, &status.message.clone());
@@ -317,22 +351,13 @@ fn run(
                     }
                 }
             }
-            let mut held: HashSet<_> = runs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, a)| {
-                    a.as_ref()
-                        .filter(|a| a.clicks.held())
-                        .map(|_| cfg.tasks[i].plan.button)
-                })
-                .collect();
+            let mut held = held_keys(cfg, &runs);
             let mut used = held.clone();
             let mut exclusive = false;
             for a in runs.iter().flatten() {
                 if let Some(c) = &a.sequence
                     && c.running
                 {
-                    held.extend(&c.held);
                     used.extend(&c.program.keys);
                     if c.program.pointer {
                         used.extend(mouse_keys())
@@ -447,6 +472,7 @@ fn run(
                             }
                         }
                         Ok(Progress::More) => {
+                            held.extend(&c.held);
                             delay = delay.min(c.due.saturating_sub(clock.now()));
                         }
                     }
@@ -471,6 +497,9 @@ fn run(
                     } else {
                         e.to_string()
                     };
+                }
+                if a.clicks.held() {
+                    held.insert(plan.button);
                 }
                 if row.count != a.clicks.count() {
                     row.cps = a.rate.measure(clock.now(), true);
@@ -552,6 +581,19 @@ fn reserve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timer_and_fallback_observe_stop_and_disconnect() {
+        let timer = crate::platform::timer::Timer::new();
+        for source in [None, timer.as_ref()] {
+            let (tx, rx) = mpsc::channel();
+            let delay = Duration::from_millis(2);
+            assert!(!wait_for_stop(&rx, delay, source));
+            tx.send(()).unwrap();
+            assert!(wait_for_stop(&rx, delay, source));
+            drop(tx);
+            assert!(wait_for_stop(&rx, Duration::ZERO, source));
+        }
+    }
     #[test]
     fn macro_reservations_are_atomic() {
         use pulse::domain::Key;
