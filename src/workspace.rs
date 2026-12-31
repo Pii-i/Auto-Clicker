@@ -15,6 +15,8 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
+    #[serde(default)]
+    pub while_held: bool,
     pub name: String,
     pub plan: Plan,
     pub toggle: Hotkey,
@@ -22,6 +24,8 @@ pub struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
+    #[serde(default)]
+    pub minimize_to_tray: bool,
     version: u8,
     pub settings: Settings,
     pub tasks: Vec<Entry>,
@@ -30,8 +34,10 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             version: 1,
+            minimize_to_tray: false,
             settings: Settings::default(),
             tasks: vec![Entry {
+                while_held: false,
                 name: "任务 1".into(),
                 plan: Plan::default(),
                 toggle: Hotkey {
@@ -51,6 +57,8 @@ pub fn key_name(key: Key) -> String {
         Key::Left => "左键".into(),
         Key::Middle => "中键".into(),
         Key::Right => "右键".into(),
+        Key::Side1 => "侧键 1".into(),
+        Key::Side2 => "侧键 2".into(),
         _ => "不支持".into(),
     }
 }
@@ -77,6 +85,7 @@ impl Workspace {
             return;
         };
         self.tasks.push(Entry {
+            while_held: false,
             name: format!("任务 {}", self.tasks.len() + 1),
             plan: Plan::default(),
             toggle: Hotkey {
@@ -90,14 +99,17 @@ impl Workspace {
             return Err("版本不支持或任务数量超限".into());
         }
         let mut seen = HashSet::new();
-        for h in self.bindings() {
+        for (index, h) in self.bindings().enumerate() {
             let mut m = h.modifiers.clone();
             m.sort();
             m.dedup();
-            if !matches!(
-                h.key,
-                Key::Keyboard(48..=57 | 65..=90 | 96..=105 | 112..=122)
-            ) || m.len() != h.modifiers.len()
+            let side = matches!(h.key, Key::Side1 | Key::Side2);
+            if side && (index < 2 || !m.is_empty())
+                || !matches!(
+                    h.key,
+                    Key::Keyboard(48..=57 | 65..=90 | 96..=105 | 112..=122)|Key::Side1|Key::Side2
+                )
+                || m.len() != h.modifiers.len()
                 || m.contains(&Modifier::Win)
                 || (m.contains(&Modifier::Alt) && h.key == Key::Keyboard(115))
             {
@@ -108,6 +120,9 @@ impl Workspace {
             }
         }
         for (i, t) in self.tasks.iter().enumerate() {
+            if t.while_held && !t.toggle.modifiers.is_empty() {
+                return Err("按住触发请使用单键或鼠标侧键".into());
+            }
             if t.name.trim().is_empty()
                 || t.name.chars().count() > 30
                 || Clicks::new(t.plan, Duration::ZERO).is_none()
@@ -154,6 +169,23 @@ pub fn save(file: &Path, data: &Workspace) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_settings_and_side_binding() {
+        let mut old = serde_json::to_value(Workspace::default()).unwrap();
+        old.as_object_mut().unwrap().remove("minimize_to_tray");
+        let entry = &mut old["tasks"][0];
+        entry.as_object_mut().unwrap().remove("while_held");
+        for field in ["duration_ms", "hold_ms"] {
+            entry["plan"].as_object_mut().unwrap().remove(field);
+        }
+        let mut cfg: Workspace = serde_json::from_value(old).unwrap();
+        assert_eq!(cfg, Workspace::default());
+        cfg.tasks[0].while_held = true;
+        cfg.tasks[0].toggle.key = Key::Side1;
+        cfg.validate().unwrap();
+        cfg.tasks[0].plan.button = Key::Side1;
+        assert!(cfg.validate().is_err());
+    }
     #[test]
     fn validate_bindings() {
         let mut w = Workspace::default();

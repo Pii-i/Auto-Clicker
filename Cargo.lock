@@ -1452,6 +1452,7 @@ name = "pulse"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "thiserror 2.0.28",

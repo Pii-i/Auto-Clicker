@@ -1,3 +1,4 @@
+use crate::platform::tray;
 use crate::worker::{Job, Status};
 use crate::workspace::{self, Workspace, hotkey, key_name};
 use eframe::egui::{self, Button, Color32 as C, Frame, RichText as Text, Ui};
@@ -12,8 +13,8 @@ const RED: C = C::from_rgb(255, 142, 152);
 pub fn open() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([922., 578.])
-            .with_min_inner_size([880., 566.]),
+            .with_inner_size([946., 646.])
+            .with_min_inner_size([912., 635.]),
         ..Default::default()
     };
     eframe::run_native(
@@ -39,6 +40,7 @@ pub fn open() -> eframe::Result {
             ctx.set_fonts(fonts);
             ctx.set_theme(egui::Theme::Dark);
             ctx.set_visuals(egui::Visuals::dark());
+            tray::install(cc);
             Ok(Box::new(App::new()))
         }),
     )
@@ -140,17 +142,20 @@ fn choice(ui: &mut Ui, s: &str, yes: bool) -> bool {
     .clicked()
 }
 
-fn keyboard(ui: &mut Ui, key: &mut Key, output: bool) {
+fn keyboard(ui: &mut Ui, key: &mut Key, output: bool, side: bool) {
     egui::ComboBox::from_id_salt("key")
         .selected_text(key_name(*key))
         .width(96.)
         .show_ui(ui, |ui| {
-            for v in (112..=122)
-                .chain(65..=90)
-                .chain(48..=57)
-                .chain(96..=105)
-                .chain(output.then_some(32))
-            {
+            if side {
+                for k in [Key::Side1, Key::Side2] {
+                    ui.selectable_value(key, k, key_name(k));
+                }
+            }
+            if output {
+                ui.selectable_value(key, Key::Keyboard(32), "空格");
+            }
+            for v in (112..=122).chain(65..=90).chain(48..=57).chain(96..=105) {
                 let k = Key::Keyboard(v);
                 ui.selectable_value(key, k, key_name(k));
             }
@@ -159,7 +164,7 @@ fn keyboard(ui: &mut Ui, key: &mut Key, output: bool) {
 fn binding(ui: &mut Ui, id: &str, h: &mut Hotkey) {
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
-            keyboard(ui, &mut h.key, false);
+            keyboard(ui, &mut h.key, false, id == "toggle");
             for m in [Modifier::Ctrl, Modifier::Alt, Modifier::Shift] {
                 let mut yes = h.modifiers.contains(&m);
                 if ui.checkbox(&mut yes, format!("{m:?}")).changed() {
@@ -224,6 +229,12 @@ impl eframe::App for App {
                     ui.label(Text::new("Pulse").strong().size(25.).color(C::WHITE));
                     ui.separator();
                     label(ui, "任务管理");
+                    if tray::available() {
+                        ui.checkbox(&mut self.cfg.minimize_to_tray, "最小化到托盘");
+                        tray::minimize(self.cfg.minimize_to_tray);
+                    } else {
+                        label(ui, "托盘不可用")
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
@@ -245,7 +256,7 @@ impl eframe::App for App {
                     card().show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.set_width(246.);
-                            ui.set_min_height(333.);
+                            ui.set_min_height(410.);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     Text::new(format!("任务列表  ·  {}", self.cfg.tasks.len()))
@@ -313,7 +324,7 @@ impl eframe::App for App {
                     card().show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.set_width(width);
-                            ui.set_min_height(333.);
+                            ui.set_min_height(410.);
                             ui.add_enabled_ui(!armed, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(Text::new("任务设置").size(16.).strong());
@@ -353,9 +364,12 @@ impl eframe::App for App {
                                                     plan.button = k
                                                 }
                                             }
-                                            if matches!(plan.button, Key::Keyboard(_)) {
-                                                keyboard(ui, &mut plan.button, true)
-                                            } else if choice(ui, "键盘", false) {
+                                            if matches!(
+                                                plan.button,
+                                                Key::Keyboard(_) | Key::Side1 | Key::Side2
+                                            ) {
+                                                keyboard(ui, &mut plan.button, true, true)
+                                            } else if choice(ui, "键盘/侧键", false) {
                                                 plan.button = Key::Keyboard(32)
                                             }
                                         });
@@ -376,13 +390,40 @@ impl eframe::App for App {
                                             );
                                         });
                                         ui.end_row();
-                                        label(ui, "执行次数");
+                                        label(ui, "按下时长");
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut plan.hold_ms)
+                                                    .range(0..=59999)
+                                                    .suffix(" ms"),
+                                            );
+                                            label(ui, "0 表示即时松开，时长须小于间隔");
+                                        });
+                                        ui.end_row();
+                                        label(ui, "执行上限");
                                         ui.horizontal(|ui| {
                                             if choice(ui, "定次", plan.count.is_some()) {
+                                                plan.duration_ms = None;
                                                 plan.count.get_or_insert(10);
                                             }
-                                            if choice(ui, "无限", plan.count.is_none()) {
+                                            if choice(ui, "定时", plan.duration_ms.is_some()) {
+                                                plan.count = None;
+                                                plan.duration_ms.get_or_insert(5000);
+                                            }
+                                            if choice(
+                                                ui,
+                                                "无限",
+                                                plan.count.is_none() && plan.duration_ms.is_none(),
+                                            ) {
+                                                plan.duration_ms = None;
                                                 plan.count = None
+                                            }
+                                            if let Some(d) = &mut plan.duration_ms {
+                                                ui.add(
+                                                    egui::DragValue::new(d)
+                                                        .range(1..=86400000)
+                                                        .suffix(" ms"),
+                                                );
                                             }
                                             if let Some(n) = &mut plan.count {
                                                 ui.add(
@@ -391,6 +432,24 @@ impl eframe::App for App {
                                                         .suffix(" 次"),
                                                 );
                                             }
+                                        });
+                                        ui.end_row();
+                                        label(ui, "触发方式");
+                                        ui.horizontal(|ui| {
+                                            if choice(ui, "切换", !task.while_held) {
+                                                task.while_held = false
+                                            }
+                                            if choice(ui, "按住", task.while_held) {
+                                                task.while_held = true
+                                            }
+                                            label(
+                                                ui,
+                                                if task.while_held {
+                                                    "松开即停止"
+                                                } else {
+                                                    "再按一次停止"
+                                                },
+                                            );
                                         });
                                         ui.end_row();
                                         label(ui, "启动 / 停止");
@@ -408,8 +467,13 @@ impl eframe::App for App {
                                 label(
                                     ui,
                                     &format!(
-                                        "{}   ·   已执行 {} 次   ·   冲突或限速跳过 {} 次",
-                                        row.state, row.count, row.skipped
+                                        "{}   ·   已执行 {} 次   ·   跳过 {} 次  {}",
+                                        row.state,
+                                        row.count,
+                                        row.skipped,
+                                        row.remaining
+                                            .map(|d| format!("剩余 {:.1} 秒", d.as_secs_f32()))
+                                            .unwrap_or_default()
                                     ),
                                 )
                             } else {

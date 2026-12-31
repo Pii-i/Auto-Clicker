@@ -35,18 +35,26 @@ pub fn alert(message: &str) {
     }
 }
 use crate::workspace::{Workspace, hotkey};
+pub mod hooks;
+pub mod tray;
 use pulse::domain::Modifier;
 pub enum Control {
     Stop,
     Pause,
     Toggle(usize),
+    Release(usize),
 }
-pub struct Hotkeys(Vec<i32>);
+pub struct Hotkeys(Vec<i32>, hooks::Hooks, usize);
 impl Hotkeys {
     pub fn register(config: &Workspace) -> Result<Self, String> {
         config.validate()?;
-        let mut keys = Self(vec![]);
+        let mut keys = Self(vec![], hooks::Hooks::install(config)?, config.tasks.len());
         for (index, h) in config.bindings().enumerate() {
+            if index >= 2
+                && (config.tasks[index - 2].while_held || matches!(h.key, Key::Side1 | Key::Side2))
+            {
+                continue;
+            }
             let Key::Keyboard(key) = h.key else {
                 return Err("只支持键盘热键".into());
             };
@@ -74,13 +82,15 @@ impl Hotkeys {
             match msg.wParam.0 {
                 1 => return vec![Control::Stop],
                 2 => actions.push(Control::Pause),
-                n if (3..=self.0.len()).contains(&n) => actions.push(Control::Toggle(n - 3)),
+                n if (3..=self.2 + 2).contains(&n) => actions.push(Control::Toggle(n - 3)),
                 _ => {}
             }
             if actions.len() > 64 {
                 return vec![Control::Stop];
             }
         }
+        let _keep_hooks = &self.1;
+        actions.extend(hooks::drain());
         actions
     }
 }
@@ -131,9 +141,19 @@ impl Target {
         pid == self.1
     }
     pub fn ready(self, key: Key) -> bool {
+        self.ready_with(key, &std::collections::HashSet::new())
+    }
+    pub fn ready_with(self, key: Key, held: &std::collections::HashSet<Key>) -> bool {
+        let free = |k| {
+            if held.contains(&k) {
+                !hooks::physical(k)
+            } else {
+                unsafe { GetAsyncKeyState(hooks::vk(k) as i32) >= 0 }
+            }
+        };
         if let Key::Keyboard(v) = key {
             // 检查本任务输出键，避免覆盖用户按住的键。
-            return Self::current() == Some(self) && unsafe { GetAsyncKeyState(v.into()) >= 0 };
+            return Self::current() == Some(self) && free(Key::Keyboard(v));
         }
         let mut point = POINT::default();
         // 每批输入前检查前台、鼠标命中窗口及已按下的物理键。
@@ -141,9 +161,9 @@ impl Target {
             Self::current() == Some(self)
                 && GetCursorPos(&mut point).is_ok()
                 && GetAncestor(WindowFromPoint(point), GA_ROOT) == self.0
-                && [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
-                    .iter()
-                    .all(|k| GetAsyncKeyState(k.0.into()) >= 0)
+                && [Key::Left, Key::Right, Key::Middle, key]
+                    .into_iter()
+                    .all(free)
         }
     }
 }
@@ -164,6 +184,13 @@ impl InputBackend for NativeInput {
             });
         }
         for (slot, event) in batch.iter_mut().zip(events) {
+            if let Event::Up(k) = event
+                && events.len() == 1
+                && hooks::physical(*k)
+            {
+                // 用户已接管该键，让物理松开完成释放。
+                return Ok(());
+            }
             if let Event::Down(Key::Keyboard(v)) | Event::Up(Key::Keyboard(v)) = event {
                 // 键盘事件与联合体 ki 对应，按下和释放一次提交。
                 *slot = INPUT {
@@ -189,6 +216,8 @@ impl InputBackend for NativeInput {
                 Event::Up(Key::Right) => MOUSEEVENTF_RIGHTUP,
                 Event::Down(Key::Middle) => MOUSEEVENTF_MIDDLEDOWN,
                 Event::Up(Key::Middle) => MOUSEEVENTF_MIDDLEUP,
+                Event::Down(Key::Side1 | Key::Side2) => MOUSEEVENTF_XDOWN,
+                Event::Up(Key::Side1 | Key::Side2) => MOUSEEVENTF_XUP,
                 _ => {
                     return Err(SendError {
                         sent: 0,
@@ -200,6 +229,11 @@ impl InputBackend for NativeInput {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
+                        mouseData: match event {
+                            Event::Down(Key::Side1) | Event::Up(Key::Side1) => 1,
+                            Event::Down(Key::Side2) | Event::Up(Key::Side2) => 2,
+                            _ => 0,
+                        },
                         dwFlags: flags,
                         ..Default::default()
                     },

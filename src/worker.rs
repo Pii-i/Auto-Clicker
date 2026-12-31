@@ -1,5 +1,5 @@
 use crate::{
-    platform::{Control, Hotkeys, NativeInput, Target, modifier_down},
+    platform::{Control, Hotkeys, NativeInput, Target, hooks, modifier_down},
     workspace::Workspace,
 };
 use pulse::scheduler::{
@@ -18,6 +18,7 @@ use std::{
 
 #[derive(Clone, Debug, Default)]
 pub struct Row {
+    pub remaining: Option<Duration>,
     pub state: &'static str,
     pub count: u32,
     pub skipped: u64,
@@ -34,6 +35,7 @@ pub struct Job {
 }
 impl Job {
     pub fn arm(config: Workspace, ctx: eframe::egui::Context) -> Self {
+        crate::platform::tray::STOP.store(false, std::sync::atomic::Ordering::Release);
         let (stop, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(Status::default()));
         let sink = latest.clone();
@@ -89,6 +91,14 @@ struct Active {
     clicks: Clicks,
     focus_pause: bool,
 }
+impl Drop for Active {
+    fn drop(&mut self) {
+        // 线程异常展开期间的最后一次释放尝试。
+        if self.clicks.held() {
+            let _ = self.clicks.release(Duration::ZERO, &mut NativeInput);
+        }
+    }
+}
 #[derive(Default)]
 struct Budget(VecDeque<Duration>);
 impl Budget {
@@ -128,133 +138,189 @@ fn run(
     let mut refresh = Duration::ZERO;
     let mut turn = 0;
     report(status);
-    loop {
-        if rx.recv_timeout(delay) != Err(RecvTimeoutError::Timeout) {
-            return "已全部停止，热键已释放".into();
-        }
-        let now = clock.now();
-        delay = Duration::from_millis(10);
-        if now - last > Duration::from_secs(2) {
-            return "系统长时间中断，已停止".into();
-        }
-        last = now;
-        for event in keys.poll() {
-            match event {
-                Control::Stop => return "已急停，热键已释放".into(),
-                Control::Pause => {
-                    // 失焦任务在原窗口内显式恢复。全局暂停与失焦状态独立保存。
-                    let recoverable = runs.iter().enumerate().any(|(i, r)| {
-                        r.as_ref().is_some_and(|a| {
-                            a.focus_pause && a.window.ready(cfg.tasks[i].plan.button)
-                        })
-                    });
-                    if !global && recoverable && runs.iter().flatten().all(|a| a.focus_pause) {
-                        for (i, r) in runs.iter_mut().enumerate() {
-                            if let Some(a) = r
-                                && a.focus_pause
-                                && a.window.ready(cfg.tasks[i].plan.button)
-                            {
-                                a.focus_pause = false;
-                                a.clicks.resume(now + Duration::from_millis(500));
+    let result = (|| {
+        loop {
+            if rx.recv_timeout(delay) != Err(RecvTimeoutError::Timeout)
+                || crate::platform::tray::STOP.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return "已全部停止，热键已释放".into();
+            }
+            let now = clock.now();
+            delay = Duration::from_millis(10);
+            if now - last > Duration::from_secs(2) {
+                return "系统长时间中断，已停止".into();
+            }
+            last = now;
+            for event in keys.poll() {
+                match event {
+                    Control::Stop => return "已急停，热键已释放".into(),
+                    Control::Pause => {
+                        // 失焦任务在原窗口内显式恢复。全局暂停与失焦状态独立保存。
+                        let recoverable = runs.iter().enumerate().any(|(i, r)| {
+                            r.as_ref().is_some_and(|a| {
+                                a.focus_pause && a.window.ready(cfg.tasks[i].plan.button)
+                            })
+                        });
+                        if !global && recoverable && runs.iter().flatten().all(|a| a.focus_pause) {
+                            for (i, r) in runs.iter_mut().enumerate() {
+                                if let Some(a) = r
+                                    && a.focus_pause
+                                    && a.window.ready(cfg.tasks[i].plan.button)
+                                {
+                                    a.focus_pause = false;
+                                    a.clicks.resume(now);
+                                }
                             }
-                        }
-                        status.message = "已恢复当前目标".into();
-                    } else {
-                        global = !global;
-                        status.message = if global {
-                            "全局暂停".into()
+                            status.message = "已恢复当前目标".into();
                         } else {
-                            "全局恢复，失焦任务需在原窗口手动恢复".into()
-                        };
-                        if !global {
-                            for a in runs.iter_mut().flatten() {
-                                a.clicks.resume(now + Duration::from_millis(500));
+                            global = !global;
+                            status.message = if global {
+                                "全局暂停".into()
+                            } else {
+                                "全局恢复，失焦任务需在原窗口手动恢复".into()
+                            };
+                            if !global {
+                                for a in runs.iter_mut().flatten() {
+                                    if !a.focus_pause {
+                                        a.clicks.resume(now);
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                Control::Toggle(i) => {
-                    if runs[i].take().is_some() {
-                        status.rows[i].state = "停止";
-                        status.message = "任务已停止，可按热键重新启动".into();
-                        continue;
+                    Control::Toggle(i) | Control::Release(i) => {
+                        if let Some(mut a) = runs[i].take() {
+                            if let Err(e) = a.clicks.release(now, &mut backend) {
+                                return e.to_string();
+                            }
+                            status.rows[i].state = "停止";
+                            status.message = "任务已停止，可按热键重新启动".into();
+                            continue;
+                        }
+                        if matches!(event, Control::Release(_)) {
+                            continue;
+                        }
+                        if global {
+                            status.message = "请先解除全局暂停".into();
+                            continue;
+                        }
+                        let plan = cfg.tasks[i].plan;
+                        let Some(window) = Target::current().filter(|w| w.ready(plan.button))
+                        else {
+                            status.message = "请切到目标窗口，确认光标位置并松开输出键".into();
+                            continue;
+                        };
+                        let start = if cfg.tasks[i].while_held {
+                            now
+                        } else {
+                            now + Duration::from_millis(300)
+                        };
+                        let Some(clicks) = Clicks::new(plan, start) else {
+                            return "参数错误".into();
+                        };
+                        status.message = window.title();
+                        status.rows[i] = Row::default();
+                        runs[i] = Some(Active {
+                            window,
+                            clicks,
+                            focus_pause: false,
+                        });
                     }
-                    if global {
-                        status.message = "请先解除全局暂停".into();
-                        continue;
-                    }
-                    let plan = cfg.tasks[i].plan;
-                    let Some(window) = Target::current().filter(|w| w.ready(plan.button)) else {
-                        status.message = "请切到目标窗口，确认光标位置并松开输出键".into();
-                        continue;
-                    };
-                    let Some(clicks) = Clicks::new(plan, now + Duration::from_millis(300)) else {
-                        return "参数错误".into();
-                    };
-                    status.message = window.title();
-                    status.rows[i] = Row::default();
-                    runs[i] = Some(Active {
-                        window,
-                        clicks,
-                        focus_pause: false,
-                    });
                 }
             }
-        }
-        let mut used = HashSet::new();
-        for offset in 0..runs.len() {
-            let i = (turn + offset) % runs.len();
-            let Some(a) = &mut runs[i] else { continue };
-            let row = &mut status.rows[i];
-            let plan = cfg.tasks[i].plan;
-            if !a.window.alive() {
-                runs[i] = None;
-                row.state = "目标关闭";
-                continue;
-            }
-            if !a.window.ready(plan.button) {
-                a.focus_pause = true;
-            }
-            if global || a.focus_pause {
-                row.state = if global { "暂停" } else { "失焦保护" };
-                continue;
-            }
-            row.state = "运行";
-            if modifier_down() {
-                continue;
-            }
-            let at = clock.now();
-            let wait = a.clicks.remaining(at);
-            if !wait.is_zero() {
-                delay = delay.min(wait);
-                continue;
-            }
-            if !reserve(&mut used, plan.button, &mut budget, at) {
-                row.skipped += 1;
-                a.clicks
-                    .resume(at + Duration::from_millis(plan.interval_ms.into()));
-                continue;
-            }
-            if let Err(e) = a.clicks.tick(at, &mut backend) {
-                return if a.clicks.release(at, &mut backend).is_err() {
-                    "抬起失败，请手动松开输出键".into()
+            let held: HashSet<_> = runs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| {
+                    a.as_ref()
+                        .filter(|a| a.clicks.held())
+                        .map(|_| cfg.tasks[i].plan.button)
+                })
+                .collect();
+            let mut used = held.clone();
+            for offset in 0..runs.len() {
+                let i = (turn + offset) % runs.len();
+                let Some(a) = &mut runs[i] else { continue };
+                let row = &mut status.rows[i];
+                let plan = cfg.tasks[i].plan;
+                let released = cfg.tasks[i].while_held && !hooks::pressed(cfg.tasks[i].toggle.key);
+                if released || !a.window.alive() {
+                    if let Err(e) = a.clicks.release(now, &mut backend) {
+                        return e.to_string();
+                    }
+                    runs[i] = None;
+                    row.state = if released {
+                        "已松开"
+                    } else {
+                        "目标关闭"
+                    };
+                    continue;
+                }
+                row.remaining = a.clicks.time_left(now);
+                if a.clicks.expired(now) {
+                    if let Err(e) = a.clicks.release(now, &mut backend) {
+                        return e.to_string();
+                    }
+                    runs[i] = None;
+                    row.state = "完成";
+                    continue;
+                }
+                if !a.window.ready_with(plan.button, &held) {
+                    a.focus_pause = true;
+                }
+                if global || a.focus_pause {
+                    if let Err(e) = a.clicks.pause(now, &mut backend) {
+                        return e.to_string();
+                    }
+                    row.state = if global { "暂停" } else { "失焦保护" };
+                    continue;
+                }
+                row.state = "运行";
+                if !a.clicks.held() && modifier_down() {
+                    continue;
+                }
+                let at = clock.now();
+                let wait = a.clicks.remaining(at);
+                if !wait.is_zero() {
+                    delay = delay.min(wait);
+                    continue;
+                }
+                if !a.clicks.held() && !reserve(&mut used, plan.button, &mut budget, at) {
+                    row.skipped += 1;
+                    a.clicks
+                        .resume(at + Duration::from_millis(plan.interval_ms.into()));
+                    continue;
+                }
+                if let Err(e) = a.clicks.tick(at, &mut backend) {
+                    return if a.clicks.release(at, &mut backend).is_err() {
+                        "抬起失败，请手动松开输出键".into()
+                    } else {
+                        e.to_string()
+                    };
+                }
+                row.count = a.clicks.count();
+                if a.clicks.finished() {
+                    row.state = "完成";
+                    runs[i] = None;
                 } else {
-                    e.to_string()
-                };
+                    delay = delay.min(a.clicks.remaining(clock.now()))
+                }
             }
-            row.count = a.clicks.count();
-            if a.clicks.finished() {
-                row.state = "完成";
-                runs[i] = None;
-            } else {
-                delay = delay.min(a.clicks.remaining(clock.now()))
+            turn = (turn + 1) % runs.len();
+            if now >= refresh {
+                report(status);
+                refresh = now + Duration::from_millis(100);
             }
         }
-        turn = (turn + 1) % runs.len();
-        if now >= refresh {
-            report(status);
-            refresh = now + Duration::from_millis(100);
-        }
+    })();
+    let mut failed = false;
+    for a in runs.iter_mut().flatten() {
+        failed |= a.clicks.release(clock.now(), &mut backend).is_err();
+    }
+    if failed {
+        "输出键释放失败，请手动按下并松开对应键".into()
+    } else {
+        result
     }
 }
 fn reserve(
