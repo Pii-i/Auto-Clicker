@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "settings": {
+    "emergency": {"modifiers":["ctrl","alt"],"key":{"keyboard":121}},
+    "pause": {"modifiers":["ctrl","alt"],"key":{"keyboard":120}}
+  },
+  "active_profile_id": 1,
+  "profiles": [{
+    "id": 1,
+    "name": "本地测试",
+    "target": {"process":"notepad.exe"},
+    "focus_loss": "pause_manual",
+    "tasks": [{
+      "id": 1,
+      "name": "左键三次",
+      "group": null,
+      "enabled": false,
+      "hotkey": {"modifiers":[],"key":{"keyboard":119}},
+      "trigger": "count",
+      "schedule": {
+        "delay_ms": 200,
+        "interval_ms": 100,
+        "cadence": "fixed_rate",
+        "limit": {"count":3},
+        "priority": 0,
+        "timeout_ms": 5000,
+        "conflict_timeout_ms": 10000,
+        "overlap": "skip"
+      },
+      "actions": [{"id":1,"op":{"tap":{"key":"left","hold_ms":20}}}]
+    }]
+  }]
+}
