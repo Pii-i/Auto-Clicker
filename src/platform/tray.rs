@@ -95,6 +95,9 @@ unsafe extern "system" fn callback(
 ) -> LRESULT {
     // Windows 子类回调，未消费的窗口消息全部转发给 eframe。
     unsafe {
+        if super::capture::message(msg, w, l) {
+            return LRESULT(1);
+        }
         if msg == CALLBACK {
             match l.0 as u32 {
                 WM_LBUTTONUP => restore(h),

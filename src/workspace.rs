@@ -14,12 +14,39 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub path: String,
+    pub title: Option<String>,
+}
+impl Binding {
+    pub fn accepts(&self, path: &str, title: &str) -> bool {
+        self.path.eq_ignore_ascii_case(path) && self.title.as_deref().is_none_or(|s| s == title)
+    }
+    pub fn label(&self) -> String {
+        let name = self.path.rsplit('\\').next().unwrap_or(&self.path);
+        self.title
+            .as_ref()
+            .map_or_else(|| name.into(), |t| format!("{name} · {t}"))
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
+    #[serde(default)]
+    pub target: Option<Binding>,
+    #[serde(default)]
+    pub delay_ms: Option<u32>,
     #[serde(default)]
     pub while_held: bool,
     pub name: String,
     pub plan: Plan,
     pub toggle: Hotkey,
+}
+impl Entry {
+    pub fn delay(&self) -> u32 {
+        self.delay_ms
+            .unwrap_or(if self.while_held { 0 } else { 300 })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +64,8 @@ impl Default for Workspace {
             minimize_to_tray: false,
             settings: Settings::default(),
             tasks: vec![Entry {
+                target: None,
+                delay_ms: None,
                 while_held: false,
                 name: "任务 1".into(),
                 plan: Plan::default(),
@@ -78,6 +107,9 @@ impl Workspace {
             .chain(self.tasks.iter().map(|t| &t.toggle))
     }
     pub fn add(&mut self) {
+        if self.tasks.len() >= 16 {
+            return;
+        }
         let Some(v) = (112..=122).rev().chain(65..=90).find(|v| {
             let key = Key::Keyboard(*v);
             self.bindings().all(|h| h.key != key) && self.tasks.iter().all(|t| t.plan.button != key)
@@ -85,6 +117,8 @@ impl Workspace {
             return;
         };
         self.tasks.push(Entry {
+            target: None,
+            delay_ms: None,
             while_held: false,
             name: format!("任务 {}", self.tasks.len() + 1),
             plan: Plan::default(),
@@ -93,6 +127,22 @@ impl Workspace {
                 modifiers: vec![],
             },
         })
+    }
+    pub fn duplicate(&mut self, index: usize) -> usize {
+        let old = self.tasks.len();
+        if index >= old || old >= 16 {
+            return index;
+        }
+        self.add();
+        if self.tasks.len() == old {
+            return index;
+        }
+        let mut copy = self.tasks[index].clone();
+        copy.name = format!("{} 副本", copy.name.chars().take(27).collect::<String>());
+        copy.toggle = self.tasks[old].toggle.clone();
+        self.tasks[old] = copy;
+        self.tasks[index + 1..].rotate_right(1);
+        index + 1
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 || !(1..=16).contains(&self.tasks.len()) {
@@ -120,6 +170,21 @@ impl Workspace {
             }
         }
         for (i, t) in self.tasks.iter().enumerate() {
+            if t.delay() > 3_600_000 {
+                return Err("启动延迟最多一小时".into());
+            }
+            if t.target.as_ref().is_some_and(|b| {
+                b.path.trim().is_empty()
+                    || b.path.len() > 2048
+                    || b.title
+                        .as_ref()
+                        .is_some_and(|s| s.is_empty() || s.len() > 1024)
+            }) {
+                return Err("窗口绑定无效，请重新选择".into());
+            }
+            if t.plan.hold_ms >= t.plan.interval_ms {
+                return Err(format!("{} 的按下时长须小于执行间隔", t.name));
+            }
             if t.while_held && !t.toggle.modifiers.is_empty() {
                 return Err("按住触发请使用单键或鼠标侧键".into());
             }
@@ -169,6 +234,47 @@ pub fn save(file: &Path, data: &Workspace) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duplicate_preserves_parameters_and_changes_shortcut() {
+        let mut w = Workspace::default();
+        w.tasks[0].delay_ms = Some(900);
+        w.tasks[0].target = Some(Binding {
+            path: "C:\\Test.exe".into(),
+            title: Some("Alpha".into()),
+        });
+        w.add();
+        let second = w.tasks[1].clone();
+        assert_eq!(w.duplicate(0), 1);
+        assert_eq!(w.tasks[2], second);
+        assert_eq!(w.tasks[1].target, w.tasks[0].target);
+        assert_eq!(w.tasks[1].delay(), 900);
+        assert_ne!(w.tasks[1].toggle, w.tasks[0].toggle);
+        w.validate().unwrap();
+        w.tasks.swap(0, 1);
+        let restored: Workspace = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(restored, w);
+    }
+    #[test]
+    fn target_requires_path_and_optional_exact_title() {
+        let mut b = Binding {
+            path: "C:\\Test.exe".into(),
+            title: Some("Alpha".into()),
+        };
+        assert!(b.accepts("c:\\TEST.EXE", "Alpha"));
+        assert!(!b.accepts("D:\\Test.exe", "Alpha"));
+        assert!(!b.accepts("C:\\Test.exe", "Alpha 2"));
+        b.title = None;
+        assert!(b.accepts("C:\\Test.exe", "Alpha 2"));
+    }
+    #[test]
+    fn old_delay_defaults_and_bounds() {
+        let mut w = Workspace::default();
+        assert_eq!(w.tasks[0].delay(), 300);
+        w.tasks[0].while_held = true;
+        assert_eq!(w.tasks[0].delay(), 0);
+        w.tasks[0].delay_ms = Some(3_600_001);
+        assert!(w.validate().is_err());
+    }
     #[test]
     fn legacy_settings_and_side_binding() {
         let mut old = serde_json::to_value(Workspace::default()).unwrap();

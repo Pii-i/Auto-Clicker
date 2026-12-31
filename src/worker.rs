@@ -18,6 +18,8 @@ use std::{
 
 #[derive(Clone, Debug, Default)]
 pub struct Row {
+    pub cps: usize,
+    pub countdown: Duration,
     pub remaining: Option<Duration>,
     pub state: &'static str,
     pub count: u32,
@@ -25,8 +27,40 @@ pub struct Row {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    pub logs: Arc<VecDeque<String>>,
     pub message: String,
     pub rows: Vec<Row>,
+}
+impl Status {
+    fn log(&mut self, at: Duration, message: &str) {
+        let entries = Arc::make_mut(&mut self.logs);
+        if entries.len() >= 200 {
+            entries.pop_front();
+        }
+        entries.push_back(format!(
+            "{:02}:{:02}.{:03}    {message}",
+            at.as_secs() / 60,
+            at.as_secs() % 60,
+            at.subsec_millis()
+        ));
+    }
+}
+#[derive(Default)]
+struct Rate(VecDeque<Duration>);
+impl Rate {
+    fn measure(&mut self, now: Duration, completed: bool) -> usize {
+        if completed {
+            self.0.push_back(now)
+        }
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) >= Duration::from_secs(1))
+        {
+            self.0.pop_front();
+        }
+        self.0.len()
+    }
 }
 pub struct Job {
     stop: mpsc::Sender<()>,
@@ -41,6 +75,7 @@ impl Job {
         let sink = latest.clone();
         let thread = std::thread::spawn(move || {
             let mut status = Status {
+                logs: Default::default(),
                 message: "切到目标窗口，按对应任务热键开始".into(),
                 rows: vec![
                     Row {
@@ -56,8 +91,12 @@ impl Job {
                 }
                 ctx.request_repaint()
             };
+            let session = std::time::Instant::now();
             status.message = run(&config, rx, &mut status, &report);
+            status.log(session.elapsed(), &status.message.clone());
             for r in &mut status.rows {
+                r.countdown = Duration::ZERO;
+                r.remaining = None;
                 if r.state != "完成" {
                     r.state = "停止"
                 }
@@ -87,6 +126,7 @@ impl Drop for Job {
 }
 
 struct Active {
+    rate: Rate,
     window: Target,
     clicks: Clicks,
     focus_pause: bool,
@@ -137,6 +177,8 @@ fn run(
     let mut last = Duration::ZERO;
     let mut refresh = Duration::ZERO;
     let mut turn = 0;
+    let mut previous = vec![("就绪", 0u64); cfg.tasks.len()];
+    status.log(Duration::ZERO, "已启用热键");
     report(status);
     let result = (|| {
         loop {
@@ -204,23 +246,28 @@ fn run(
                             status.message = "请先解除全局暂停".into();
                             continue;
                         }
-                        let plan = cfg.tasks[i].plan;
-                        let Some(window) = Target::current().filter(|w| w.ready(plan.button))
+                        let entry = &cfg.tasks[i];
+                        let plan = entry.plan;
+                        let Some(window) = Target::current()
+                            .filter(|w| w.ready(plan.button) && w.matches(entry.target.as_ref()))
                         else {
-                            status.message = "请切到目标窗口，确认光标位置并松开输出键".into();
+                            status.message =
+                                format!("{} 未启动，请检查绑定、前台窗口和按键状态", entry.name);
+                            status.log(now, &status.message.clone());
                             continue;
                         };
-                        let start = if cfg.tasks[i].while_held {
-                            now
-                        } else {
-                            now + Duration::from_millis(300)
-                        };
+                        let start = now + Duration::from_millis(entry.delay().into());
+                        status.log(
+                            now,
+                            &format!("{}  已触发，延迟 {} ms", entry.name, entry.delay()),
+                        );
                         let Some(clicks) = Clicks::new(plan, start) else {
                             return "参数错误".into();
                         };
                         status.message = window.title();
                         status.rows[i] = Row::default();
                         runs[i] = Some(Active {
+                            rate: Rate::default(),
                             window,
                             clicks,
                             focus_pause: false,
@@ -242,6 +289,8 @@ fn run(
                 let i = (turn + offset) % runs.len();
                 let Some(a) = &mut runs[i] else { continue };
                 let row = &mut status.rows[i];
+                row.cps = a.rate.measure(now, false);
+                row.countdown = a.clicks.startup_left(now);
                 let plan = cfg.tasks[i].plan;
                 let released = cfg.tasks[i].while_held && !hooks::pressed(cfg.tasks[i].toggle.key);
                 if released || !a.window.alive() {
@@ -265,7 +314,9 @@ fn run(
                     row.state = "完成";
                     continue;
                 }
-                if !a.window.ready_with(plan.button, &held) {
+                if !a.window.ready_with(plan.button, &held)
+                    || !a.window.caption_matches(cfg.tasks[i].target.as_ref())
+                {
                     a.focus_pause = true;
                 }
                 if global || a.focus_pause {
@@ -275,7 +326,11 @@ fn run(
                     row.state = if global { "暂停" } else { "失焦保护" };
                     continue;
                 }
-                row.state = "运行";
+                row.state = if row.countdown.is_zero() {
+                    "运行"
+                } else {
+                    "倒计时"
+                };
                 if !a.clicks.held() && modifier_down() {
                     continue;
                 }
@@ -298,6 +353,9 @@ fn run(
                         e.to_string()
                     };
                 }
+                if row.count != a.clicks.count() {
+                    row.cps = a.rate.measure(clock.now(), true);
+                }
                 row.count = a.clicks.count();
                 if a.clicks.finished() {
                     row.state = "完成";
@@ -307,6 +365,22 @@ fn run(
                 }
             }
             turn = (turn + 1) % runs.len();
+            for (i, prev) in previous.iter_mut().enumerate() {
+                let row = &mut status.rows[i];
+                if runs[i].is_none() {
+                    row.countdown = Duration::ZERO;
+                    row.remaining = None;
+                }
+                let next = (row.state, row.skipped);
+                if prev.0 != next.0 || (prev.1 == 0 && next.1 > 0) {
+                    let message = format!(
+                        "{}  {}  ·  完成 {} 次，跳过 {} 次",
+                        cfg.tasks[i].name, row.state, row.count, row.skipped
+                    );
+                    status.log(now, &message)
+                }
+                *prev = next;
+            }
             if now >= refresh {
                 report(status);
                 refresh = now + Duration::from_millis(100);
@@ -334,6 +408,29 @@ fn reserve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rolling_rate_counts_completions_in_last_second() {
+        let mut rate = Rate::default();
+        for (ms, done, want) in [
+            (0, true, 1),
+            (20, false, 1),
+            (100, true, 2),
+            (1000, false, 1),
+            (1100, false, 0),
+        ] {
+            assert_eq!(rate.measure(Duration::from_millis(ms), done), want);
+        }
+    }
+    #[test]
+    fn bounded_log_keeps_latest() {
+        let mut status = Status::default();
+        for i in 0..250 {
+            status.log(Duration::from_millis(i), &i.to_string())
+        }
+        assert_eq!(status.logs.len(), 200);
+        assert!(status.logs[0].ends_with(" 50"));
+        assert!(status.logs[199].ends_with(" 249"));
+    }
     #[test]
     fn concurrent_keys() {
         use pulse::domain::Key;

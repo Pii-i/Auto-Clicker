@@ -35,7 +35,9 @@ pub fn alert(message: &str) {
     }
 }
 use crate::workspace::{Workspace, hotkey};
+pub mod capture;
 pub mod hooks;
+pub mod targets;
 pub mod tray;
 use pulse::domain::Modifier;
 pub enum Control {

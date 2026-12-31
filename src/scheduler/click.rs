@@ -27,6 +27,7 @@ impl Default for Plan {
     }
 }
 pub struct Clicks {
+    start: Duration,
     plan: Plan,
     next: Duration,
     done: u32,
@@ -49,6 +50,7 @@ impl Clicks {
             return None;
         }
         Some(Self {
+            start: now,
             plan,
             next: now,
             done: 0,
@@ -64,6 +66,10 @@ impl Clicks {
     pub fn count(&self) -> u32 {
         self.done
     }
+    /// 暂停时保留启动倒计时，不与后续点击间隔混用。
+    pub fn startup_left(&self, now: Duration) -> Duration {
+        self.start.saturating_sub(self.paused_at.unwrap_or(now))
+    }
     pub fn finished(&self) -> bool {
         self.stopped
     }
@@ -76,6 +82,7 @@ impl Clicks {
     pub fn resume(&mut self, now: Duration) {
         if let Some(since) = self.paused_at.take() {
             let shift = now.saturating_sub(since);
+            self.start += shift;
             if let Some(d) = &mut self.deadline {
                 *d += shift;
             }

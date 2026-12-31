@@ -7,6 +7,19 @@ use std::time::Duration;
 fn ms(t: u64) -> Duration {
     Duration::from_millis(t)
 }
+#[test]
+fn delayed_start_pauses_before_first_press() {
+    let mut b = MockInput::default();
+    let mut c = Clicks::new(timed(), ms(300)).unwrap();
+    c.pause(ms(100), &mut b).unwrap();
+    assert_eq!(c.startup_left(ms(500)), ms(200));
+    c.resume(ms(500));
+    c.tick(ms(699), &mut b).unwrap();
+    assert!(b.events.is_empty());
+    c.tick(ms(700), &mut b).unwrap();
+    assert_eq!(b.events.len(), 1);
+    assert_eq!(c.time_left(ms(700)), Some(ms(120)));
+}
 fn timed() -> Plan {
     Plan {
         button: Key::Side1,
