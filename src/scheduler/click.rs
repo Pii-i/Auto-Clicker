@@ -4,7 +4,8 @@ use crate::{
     input::{Event, InputBackend, SendError},
 };
 use std::time::Duration;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Plan {
     pub button: Key,
     pub interval_ms: u32,
@@ -28,7 +29,7 @@ pub struct Clicks {
 }
 impl Clicks {
     pub fn new(plan: Plan, now: Duration) -> Option<Self> {
-        if !matches!(plan.button, Key::Left | Key::Right | Key::Middle)
+        if !matches!(plan.button, Key::Left | Key::Right | Key::Middle | Key::Keyboard(32|48..=57|65..=90|96..=105|112..=122))
             || !(10..=60000).contains(&plan.interval_ms)
             || plan.count == Some(0)
         {

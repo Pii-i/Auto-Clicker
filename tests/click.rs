@@ -55,10 +55,32 @@ fn partial_batch_releases_only_sent_down() {
     }
 }
 #[test]
+fn keyboard_pairs() {
+    for v in [32, 48, 65, 96, 112, 122] {
+        let key = Key::Keyboard(v);
+        let mut input = MockInput::default();
+        let mut run = Clicks::new(
+            Plan {
+                button: key,
+                count: Some(1),
+                ..Plan::default()
+            },
+            ms(0),
+        )
+        .unwrap();
+        run.tick(ms(0), &mut input).unwrap();
+        assert_eq!(
+            input.events,
+            [(ms(0), Event::Down(key)), (ms(0), Event::Up(key))]
+        );
+        assert!(run.finished());
+    }
+}
+#[test]
 fn limits() {
     for plan in [
         Plan {
-            button: Key::Keyboard(65),
+            button: Key::Keyboard(0),
             ..Plan::default()
         },
         Plan {

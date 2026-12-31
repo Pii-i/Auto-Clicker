@@ -34,40 +34,54 @@ pub fn alert(message: &str) {
         );
     }
 }
+use crate::workspace::{Workspace, hotkey};
+use pulse::domain::Modifier;
 pub enum Control {
     Stop,
     Pause,
-    Toggle,
+    Toggle(usize),
 }
 pub struct Hotkeys(Vec<i32>);
 impl Hotkeys {
-    pub fn register() -> Result<Self, String> {
+    pub fn register(config: &Workspace) -> Result<Self, String> {
+        config.validate()?;
         let mut keys = Self(vec![]);
-        for (id, mods, key, name) in [
-            (1, MOD_CONTROL | MOD_ALT, VK_F10, "Ctrl + Alt + F10"),
-            (2, MOD_CONTROL | MOD_ALT, VK_F9, "Ctrl + Alt + F9"),
-            (3, HOT_KEY_MODIFIERS(0), VK_F8, "F8"),
-        ] {
-            // 线程级注册，由同线程 Drop 对称注销，包括部分失败路径。
-            unsafe { RegisterHotKey(None, id, mods | MOD_NOREPEAT, key.0.into()) }
-                .map_err(|_| format!("无法注册 {name}，请检查热键占用"))?;
-            keys.0.push(id)
+        for (index, h) in config.bindings().enumerate() {
+            let Key::Keyboard(key) = h.key else {
+                return Err("只支持键盘热键".into());
+            };
+            let id = index as i32 + 1;
+            let mods = h.modifiers.iter().fold(MOD_NOREPEAT, |mods, m| {
+                mods | match m {
+                    Modifier::Ctrl => MOD_CONTROL,
+                    Modifier::Alt => MOD_ALT,
+                    Modifier::Shift => MOD_SHIFT,
+                    Modifier::Win => MOD_WIN,
+                }
+            });
+            // 线程级注册，局部失败时也由 Drop 注销。
+            unsafe { RegisterHotKey(None, id, mods, key.into()) }
+                .map_err(|_| format!("热键被占用：{}", hotkey(h)))?;
+            keys.0.push(id);
         }
         Ok(keys)
     }
-    pub fn poll(&self) -> Option<Control> {
+    pub fn poll(&self) -> Vec<Control> {
         let mut msg = MSG::default();
-        // MSG 是当前线程栈上的可写缓冲，急停优先于同批控制消息。
-        let mut action = None;
+        let mut actions = vec![];
+        // 消息结构仅供本线程写入，同一批中优先处理急停。
         while unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
             match msg.wParam.0 {
-                1 => return Some(Control::Stop),
-                2 => action = Some(Control::Pause),
-                3 => action = Some(Control::Toggle),
+                1 => return vec![Control::Stop],
+                2 => actions.push(Control::Pause),
+                n if (3..=self.0.len()).contains(&n) => actions.push(Control::Toggle(n - 3)),
                 _ => {}
             }
+            if actions.len() > 64 {
+                return vec![Control::Stop];
+            }
         }
-        action
+        actions
     }
 }
 impl Drop for Hotkeys {
@@ -116,7 +130,11 @@ impl Target {
         }
         pid == self.1
     }
-    pub fn ready(self) -> bool {
+    pub fn ready(self, key: Key) -> bool {
+        if let Key::Keyboard(v) = key {
+            // 检查本任务输出键，避免覆盖用户按住的键。
+            return Self::current() == Some(self) && unsafe { GetAsyncKeyState(v.into()) >= 0 };
+        }
         let mut point = POINT::default();
         // 每批输入前检查前台、鼠标命中窗口及已按下的物理键。
         unsafe {
@@ -135,8 +153,8 @@ pub fn modifier_down() -> bool {
         .iter()
         .any(|key| unsafe { GetAsyncKeyState(key.0.into()) < 0 })
 }
-pub struct Mouse;
-impl InputBackend for Mouse {
+pub struct NativeInput;
+impl InputBackend for NativeInput {
     fn send(&mut self, _: Duration, events: &[Event]) -> Result<(), SendError> {
         let mut batch = [INPUT::default(); 2];
         if events.len() > 2 {
@@ -146,6 +164,24 @@ impl InputBackend for Mouse {
             });
         }
         for (slot, event) in batch.iter_mut().zip(events) {
+            if let Event::Down(Key::Keyboard(v)) | Event::Up(Key::Keyboard(v)) = event {
+                // 键盘事件与联合体 ki 对应，按下和释放一次提交。
+                *slot = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY((*v).into()),
+                            dwFlags: if matches!(event, Event::Up(_)) {
+                                KEYEVENTF_KEYUP
+                            } else {
+                                Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    },
+                };
+                continue;
+            }
             let flags = match event {
                 Event::Down(Key::Left) => MOUSEEVENTF_LEFTDOWN,
                 Event::Up(Key::Left) => MOUSEEVENTF_LEFTUP,

@@ -1,6 +1,7 @@
 mod platform;
 mod ui;
 mod worker;
+mod workspace;
 use pulse::domain::{ConfigFile, MAX_BYTES};
 use std::{
     fs::File,

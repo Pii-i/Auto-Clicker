@@ -1,6 +1,8 @@
 use crate::worker::{Job, Status};
+use crate::workspace::{self, Workspace, hotkey, key_name};
 use eframe::egui::{self, Button, Color32 as C, Frame, RichText as Text, Ui};
-use pulse::{domain::Key, scheduler::click::Plan};
+use pulse::domain::{Hotkey, Key, Modifier};
+use std::time::{Duration, Instant};
 
 const BLUE: C = C::from_rgb(136, 184, 255);
 const MUTED: C = C::from_rgb(161, 175, 198);
@@ -10,12 +12,12 @@ const RED: C = C::from_rgb(255, 142, 152);
 pub fn open() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([720., 470.])
-            .with_min_inner_size([660., 465.]),
+            .with_inner_size([922., 578.])
+            .with_min_inner_size([880., 566.]),
         ..Default::default()
     };
     eframe::run_native(
-        "Pulse  ·  鼠标连点",
+        "Pulse  ·  键鼠连点",
         options,
         Box::new(|cc| {
             let ctx = &cc.egui_ctx;
@@ -37,22 +39,90 @@ pub fn open() -> eframe::Result {
             ctx.set_fonts(fonts);
             ctx.set_theme(egui::Theme::Dark);
             ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(App {
-                plan: Plan::default(),
-                job: None,
-                status: Status {
-                    state: "待命",
-                    message: "先启用热键，再切换到目标窗口按 F8 开始".into(),
-                    count: 0,
-                },
-            }))
+            Ok(Box::new(App::new()))
         }),
     )
 }
 struct App {
-    plan: Plan,
+    cfg: Workspace,
+    selected: usize,
     job: Option<Job>,
     status: Status,
+    dirty: Option<Instant>,
+    saved: String,
+    readonly: bool,
+    writer: std::sync::mpsc::Sender<Option<Workspace>>,
+    results: std::sync::mpsc::Receiver<String>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pending: usize,
+}
+impl App {
+    fn new() -> Self {
+        let mut saved = "本地工作区".to_owned();
+        let mut readonly = false;
+        let cfg = match workspace::path() {
+            Some(p) if p.exists() => match workspace::load(&p) {
+                Ok(w) => {
+                    saved = "已加载".into();
+                    w
+                }
+                Err(_) => {
+                    readonly = true;
+                    saved = "原文件异常，已禁止写入".into();
+                    workspace::load(&p.with_extension("bak")).unwrap_or_default()
+                }
+            },
+            _ => Workspace::default(),
+        };
+        let (writer, queue) = std::sync::mpsc::channel::<Option<Workspace>>();
+        let (report, results) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            while let Ok(Some(data)) = queue.recv() {
+                let result = match workspace::path() {
+                    Some(p) => match workspace::save(&p, &data) {
+                        Ok(()) => "已自动保存".into(),
+                        Err(e) => format!("保存失败 {e}"),
+                    },
+                    None => "保存目录不可用".into(),
+                };
+                let _ = report.send(result);
+            }
+        });
+        Self {
+            writer,
+            results,
+            thread: Some(thread),
+            pending: 0,
+            cfg,
+            selected: 0,
+            job: None,
+            status: Status::default(),
+            dirty: None,
+            saved,
+            readonly,
+        }
+    }
+    fn persist(&mut self) {
+        if self.readonly || self.dirty.is_none() {
+            return;
+        }
+        self.dirty = None;
+        if self.writer.send(Some(self.cfg.clone())).is_ok() {
+            self.pending += 1
+        } else {
+            self.saved = "保存线程不可用".into()
+        }
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        self.job.take();
+        self.persist();
+        let _ = self.writer.send(None);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 fn card() -> Frame {
     Frame::new().fill(PANEL).corner_radius(12).inner_margin(18)
@@ -69,23 +139,64 @@ fn choice(ui: &mut Ui, s: &str, yes: bool) -> bool {
     )
     .clicked()
 }
+
+fn keyboard(ui: &mut Ui, key: &mut Key, output: bool) {
+    egui::ComboBox::from_id_salt("key")
+        .selected_text(key_name(*key))
+        .width(96.)
+        .show_ui(ui, |ui| {
+            for v in (112..=122)
+                .chain(65..=90)
+                .chain(48..=57)
+                .chain(96..=105)
+                .chain(output.then_some(32))
+            {
+                let k = Key::Keyboard(v);
+                ui.selectable_value(key, k, key_name(k));
+            }
+        });
+}
+fn binding(ui: &mut Ui, id: &str, h: &mut Hotkey) {
+    ui.push_id(id, |ui| {
+        ui.horizontal(|ui| {
+            keyboard(ui, &mut h.key, false);
+            for m in [Modifier::Ctrl, Modifier::Alt, Modifier::Shift] {
+                let mut yes = h.modifiers.contains(&m);
+                if ui.checkbox(&mut yes, format!("{m:?}")).changed() {
+                    h.modifiers.retain(|v| *v != m);
+                    if yes {
+                        h.modifiers.push(m);
+                        h.modifiers.sort();
+                    }
+                }
+            }
+        })
+    });
+}
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        if let Some(job) = &self.job {
-            while let Ok(s) = job.updates.try_recv() {
-                self.status = s
+        if let Some(j) = &self.job {
+            let done = j.done();
+            if let Ok(s) = j.latest.lock() {
+                self.status = s.clone()
             }
-            if job.done() {
-                for s in job.updates.try_iter() {
-                    self.status = s
-                }
+            if done {
                 self.job = None
             } else {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(150));
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
             }
         }
+        for msg in self.results.try_iter() {
+            self.pending -= 1;
+            if self.pending == 0 && self.dirty.is_none() {
+                self.saved = msg
+            }
+        }
+        if self.pending > 0 {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         let armed = self.job.is_some();
+        let before = self.cfg.clone();
         egui::CentralPanel::default()
             .frame(Frame::new().fill(DARK).inner_margin(24))
             .show(ui, |ui| {
@@ -112,7 +223,7 @@ impl eframe::App for App {
                     );
                     ui.label(Text::new("Pulse").strong().size(25.).color(C::WHITE));
                     ui.separator();
-                    label(ui, "鼠标连点");
+                    label(ui, "任务管理");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
@@ -125,123 +236,243 @@ impl eframe::App for App {
                         {
                             j.stop()
                         }
-                        label(ui, "Ctrl + Alt + F10");
+                        label(ui, &hotkey(&self.cfg.settings.emergency));
                     });
                 });
                 ui.add_space(4.);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            Text::new(self.status.state)
-                                .size(19.)
-                                .strong()
-                                .color(if armed { BLUE } else { C::WHITE }),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            label(ui, "次点击");
-                            ui.label(
-                                Text::new(self.status.count.to_string())
-                                    .size(23.)
-                                    .strong()
-                                    .color(BLUE),
-                            );
-                        });
-                    });
-                    ui.add(
-                        egui::Label::new(Text::new(&self.status.message).size(14.).color(MUTED))
-                            .truncate(),
-                    )
-                    .on_hover_text(&self.status.message);
-                });
-                ui.add_space(2.);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add_enabled_ui(!armed, |ui| {
-                        egui::Grid::new("plan")
-                            .min_col_width(92.)
-                            .spacing([16., 15.])
-                            .show(ui, |ui| {
-                                label(ui, "鼠标按键");
-                                ui.horizontal(|ui| {
-                                    for (k, name) in [
-                                        (Key::Left, "左键"),
-                                        (Key::Right, "右键"),
-                                        (Key::Middle, "中键"),
-                                    ] {
-                                        if choice(ui, name, self.plan.button == k) {
-                                            self.plan.button = k
+
+                ui.horizontal_top(|ui| {
+                    card().show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(246.);
+                            ui.set_min_height(333.);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    Text::new(format!("任务列表  ·  {}", self.cfg.tasks.len()))
+                                        .size(16.)
+                                        .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !armed && self.cfg.tasks.len() < 16,
+                                                Button::new("+  新建"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.cfg.add();
+                                            self.selected = self.cfg.tasks.len() - 1;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .max_height(273.)
+                                .show(ui, |ui| {
+                                    for (i, t) in self.cfg.tasks.iter().enumerate() {
+                                        let row = self.status.rows.get(i);
+                                        let state = row.map_or("待命", |r| r.state);
+                                        let fill = if i == self.selected {
+                                            C::from_rgb(40, 63, 97)
+                                        } else {
+                                            DARK
+                                        };
+                                        let text = format!(
+                                            "{}   ·   {}\n{}    {}    {} 次",
+                                            t.name.chars().take(10).collect::<String>(),
+                                            hotkey(&t.toggle),
+                                            key_name(t.plan.button),
+                                            state,
+                                            row.map_or(0, |r| r.count)
+                                        );
+                                        if ui
+                                            .add(
+                                                Button::new(Text::new(text).size(14.).color(
+                                                    if i == self.selected {
+                                                        BLUE
+                                                    } else {
+                                                        C::WHITE
+                                                    },
+                                                ))
+                                                .min_size(egui::vec2(238., 59.))
+                                                .fill(fill)
+                                                .corner_radius(8),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.selected = i
                                         }
                                     }
                                 });
-                                ui.end_row();
-                                label(ui, "点击间隔");
+                        })
+                    });
+                    let width = ui.available_width() - 36.;
+                    card().show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(width);
+                            ui.set_min_height(333.);
+                            ui.add_enabled_ui(!armed, |ui| {
                                 ui.horizontal(|ui| {
+                                    ui.label(Text::new("任务设置").size(16.).strong());
                                     ui.add(
-                                        egui::DragValue::new(&mut self.plan.interval_ms)
-                                            .range(10..=60000)
-                                            .suffix(" ms"),
+                                        egui::TextEdit::singleline(
+                                            &mut self.cfg.tasks[self.selected].name,
+                                        )
+                                        .char_limit(30)
+                                        .desired_width(206.),
                                     );
-                                    label(
-                                        ui,
-                                        &format!(
-                                            "约 {:.2} 次 / 秒",
-                                            1000. / self.plan.interval_ms as f64
-                                        ),
-                                    );
-                                });
-                                ui.end_row();
-                                label(ui, "执行次数");
-                                ui.horizontal(|ui| {
-                                    if choice(ui, "定次", self.plan.count.is_some()) {
-                                        self.plan.count.get_or_insert(10);
-                                    }
-                                    if choice(ui, "无限", self.plan.count.is_none()) {
-                                        self.plan.count = None
-                                    }
-                                    if let Some(n) = &mut self.plan.count {
-                                        ui.add(
-                                            egui::DragValue::new(n)
-                                                .range(1..=1000000)
-                                                .suffix(" 次"),
-                                        );
+                                    if ui
+                                        .add_enabled(
+                                            self.cfg.tasks.len() > 1,
+                                            Button::new(Text::new("移除任务").color(RED)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.cfg.tasks.remove(self.selected);
+                                        self.selected = self.selected.saturating_sub(1);
                                     }
                                 });
-                                ui.end_row();
+                                ui.separator();
+                                let task = &mut self.cfg.tasks[self.selected];
+                                let plan = &mut task.plan;
+                                egui::Grid::new("editor")
+                                    .spacing([20., 10.])
+                                    .min_col_width(80.)
+                                    .show(ui, |ui| {
+                                        label(ui, "输出按键");
+                                        ui.horizontal(|ui| {
+                                            for (k, name) in [
+                                                (Key::Left, "左键"),
+                                                (Key::Right, "右键"),
+                                                (Key::Middle, "中键"),
+                                            ] {
+                                                if choice(ui, name, plan.button == k) {
+                                                    plan.button = k
+                                                }
+                                            }
+                                            if matches!(plan.button, Key::Keyboard(_)) {
+                                                keyboard(ui, &mut plan.button, true)
+                                            } else if choice(ui, "键盘", false) {
+                                                plan.button = Key::Keyboard(32)
+                                            }
+                                        });
+                                        ui.end_row();
+                                        label(ui, "执行间隔");
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut plan.interval_ms)
+                                                    .range(10..=60000)
+                                                    .suffix(" ms"),
+                                            );
+                                            label(
+                                                ui,
+                                                &format!(
+                                                    "约 {:.2} 次 / 秒",
+                                                    1000. / plan.interval_ms as f64
+                                                ),
+                                            );
+                                        });
+                                        ui.end_row();
+                                        label(ui, "执行次数");
+                                        ui.horizontal(|ui| {
+                                            if choice(ui, "定次", plan.count.is_some()) {
+                                                plan.count.get_or_insert(10);
+                                            }
+                                            if choice(ui, "无限", plan.count.is_none()) {
+                                                plan.count = None
+                                            }
+                                            if let Some(n) = &mut plan.count {
+                                                ui.add(
+                                                    egui::DragValue::new(n)
+                                                        .range(1..=1000000)
+                                                        .suffix(" 次"),
+                                                );
+                                            }
+                                        });
+                                        ui.end_row();
+                                        label(ui, "启动 / 停止");
+                                        binding(ui, "toggle", &mut task.toggle);
+                                        ui.end_row();
+                                        label(ui, "暂停 / 恢复");
+                                        binding(ui, "pause", &mut self.cfg.settings.pause);
+                                        ui.end_row();
+                                        label(ui, "全局急停");
+                                        binding(ui, "stop", &mut self.cfg.settings.emergency);
+                                        ui.end_row();
+                                    });
                             });
+                            if let Some(row) = self.status.rows.get(self.selected) {
+                                label(
+                                    ui,
+                                    &format!(
+                                        "{}   ·   已执行 {} 次   ·   冲突或限速跳过 {} 次",
+                                        row.state, row.count, row.skipped
+                                    ),
+                                )
+                            } else {
+                                label(ui, "暂停和急停热键对所有任务生效")
+                            }
+                        })
                     });
                 });
-                ui.add_space(3.);
-                if ui
-                    .add_enabled_ui(!armed, |ui| {
-                        ui.add_sized(
-                            [ui.available_width(), 44.],
+                if before != self.cfg {
+                    self.status = Status::default();
+                    if !self.readonly {
+                        self.dirty = Some(Instant::now());
+                        self.saved = "等待保存".into();
+                    }
+                }
+                let valid = self.cfg.validate();
+                let msg = if let Err(e) = &valid {
+                    e.as_str()
+                } else if self.status.message.is_empty() {
+                    "启用后切到目标窗口，按任务热键开始。失焦后需手动恢复。"
+                } else {
+                    &self.status.message
+                };
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            valid.is_ok() && !armed,
                             Button::new(
                                 Text::new(if armed {
                                     "热键已启用"
                                 } else {
-                                    "启用热键"
+                                    "启用全部热键"
                                 })
                                 .size(16.)
                                 .strong()
                                 .color(DARK),
                             )
                             .fill(BLUE)
-                            .corner_radius(9),
+                            .min_size(egui::vec2(155., 42.)),
                         )
-                    })
-                    .inner
-                    .clicked()
-                {
-                    self.job = Some(Job::arm(self.plan, ui.ctx().clone()));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    label(ui, "F8   开始 / 停止");
-                    ui.separator();
-                    label(ui, "Ctrl + Alt + F9   暂停 / 恢复");
-                    ui.separator();
-                    label(ui, "移出目标或失焦自动暂停");
+                        .clicked()
+                    {
+                        self.job = Some(Job::arm(self.cfg.clone(), ui.ctx().clone()));
+                    }
+                    ui.add(
+                        egui::Label::new(Text::new(msg).size(14.).color(if valid.is_err() {
+                            RED
+                        } else {
+                            C::WHITE
+                        }))
+                        .truncate(),
+                    )
+                    .on_hover_text(msg);
                 });
+                label(ui, &self.saved);
             });
+        if let Some(at) = self.dirty {
+            if at.elapsed() >= Duration::from_millis(450) {
+                self.persist();
+                ui.ctx().request_repaint()
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(460));
+            }
+        }
     }
 }
