@@ -47,6 +47,8 @@ pub fn open() -> eframe::Result {
     )
 }
 struct App {
+    validation: Result<(), String>,
+    editor: Option<crate::editor::Editor>,
     recording: Option<(&'static str, usize)>,
     windows: Option<Vec<targets::Candidate>>,
     filter: String,
@@ -172,7 +174,9 @@ impl App {
             }
         });
         Self {
+            validation: cfg.validate(),
             recording: None,
+            editor: None,
             windows: None,
             filter: String::new(),
             show_log: false,
@@ -323,6 +327,24 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(10., 8.);
                 ui.spacing_mut().interact_size.y = 30.;
+                if let Some(editor) = &mut self.editor {
+                    if let Some(exit) = editor.show(ui, &mut self.cfg, self.selected) {
+                        self.editor = None;
+                        if !matches!(exit, crate::editor::Exit::Discard) {
+                            self.validation = self.cfg.validate();
+                            self.status = Status {
+                                logs: self.status.logs.clone(),
+                                ..Default::default()
+                            };
+                            if !self.readonly {
+                                self.dirty = Some(Instant::now());
+                                self.saved = "等待保存".into();
+                            }
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                    return;
+                }
                 ui.horizontal(|ui| {
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(34., 34.), egui::Sense::hover());
@@ -345,6 +367,12 @@ impl eframe::App for App {
                     ui.label(Text::new("Pulse").strong().size(25.).color(C::WHITE));
                     ui.separator();
                     label(ui, "任务管理");
+                    if ui
+                        .add_enabled(!armed, Button::new(Text::new("宏编辑器").color(BLUE)))
+                        .clicked()
+                    {
+                        self.editor = Some(crate::editor::Editor::new(&self.cfg, self.selected));
+                    }
                     if ui.selectable_label(self.show_log, "运行日志").clicked() {
                         self.show_log = !self.show_log
                     }
@@ -414,7 +442,11 @@ impl eframe::App for App {
                                             "{}   ·   {}\n{}    {}    {} 次",
                                             t.name.chars().take(10).collect::<String>(),
                                             hotkey(&t.toggle),
-                                            key_name(t.plan.button),
+                                            if t.actions.is_some() {
+                                                "宏".into()
+                                            } else {
+                                                key_name(t.plan.button)
+                                            },
                                             state,
                                             row.map_or(0, |r| r.count)
                                         );
@@ -473,18 +505,26 @@ impl eframe::App for App {
                                         let cps = row
                                             .map_or_else(|| "—".to_owned(), |r| r.cps.to_string());
                                         ui.label(
-                                            Text::new(format!("{cps} CPS"))
-                                                .strong()
-                                                .color(BLUE)
-                                                .size(20.),
+                                            Text::new(if task.actions.is_some() {
+                                                format!("{cps} 轮/秒")
+                                            } else {
+                                                format!("{cps} CPS")
+                                            })
+                                            .strong()
+                                            .color(BLUE)
+                                            .size(20.),
                                         );
                                     });
                                     label(
                                         ui,
-                                        &format!(
-                                            "计划 {:.2} 次 / 秒",
-                                            1000.0 / task.plan.interval_ms as f64
-                                        ),
+                                        &if task.actions.is_some() {
+                                            format!("轮间等待 {} ms", task.plan.interval_ms)
+                                        } else {
+                                            format!(
+                                                "计划 {:.2} 次 / 秒",
+                                                1000.0 / task.plan.interval_ms as f64
+                                            )
+                                        },
                                     );
                                 });
                         })
@@ -527,7 +567,8 @@ impl eframe::App for App {
                                     );
                                     if ui
                                         .add_enabled(
-                                            self.cfg.tasks.len() > 1,
+                                            self.cfg.tasks.len() > 1
+                                                && !self.cfg.referenced(self.selected),
                                             Button::new(Text::new("移除任务").color(RED)),
                                         )
                                         .clicked()
@@ -565,53 +606,78 @@ impl eframe::App for App {
                                             .on_hover_text(name);
                                         });
                                         ui.end_row();
-                                        label(ui, "输出按键");
-                                        ui.horizontal(|ui| {
-                                            for (k, name) in [
-                                                (Key::Left, "左键"),
-                                                (Key::Right, "右键"),
-                                                (Key::Middle, "中键"),
-                                            ] {
-                                                if choice(ui, name, plan.button == k) {
-                                                    plan.button = k
+                                        if let Some(actions) = &task.actions {
+                                            label(ui, "宏动作");
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    Text::new(format!(
+                                                        "{} 个顶层动作",
+                                                        actions.len()
+                                                    ))
+                                                    .color(BLUE),
+                                                );
+                                                label(ui, "从顶部宏编辑器修改，按完整轮次计数");
+                                            });
+                                        } else {
+                                            label(ui, "输出按键");
+                                            ui.horizontal(|ui| {
+                                                for (k, name) in [
+                                                    (Key::Left, "左键"),
+                                                    (Key::Right, "右键"),
+                                                    (Key::Middle, "中键"),
+                                                ] {
+                                                    if choice(ui, name, plan.button == k) {
+                                                        plan.button = k
+                                                    }
                                                 }
-                                            }
-                                            if matches!(
-                                                plan.button,
-                                                Key::Keyboard(_) | Key::Side1 | Key::Side2
-                                            ) {
-                                                keyboard(ui, &mut plan.button, true, true)
-                                            } else if choice(ui, "键盘/侧键", false) {
-                                                plan.button = Key::Keyboard(32)
-                                            }
-                                        });
+                                                if matches!(
+                                                    plan.button,
+                                                    Key::Keyboard(_) | Key::Side1 | Key::Side2
+                                                ) {
+                                                    keyboard(ui, &mut plan.button, true, true)
+                                                } else if choice(ui, "键盘/侧键", false) {
+                                                    plan.button = Key::Keyboard(32)
+                                                }
+                                            });
+                                        }
                                         ui.end_row();
-                                        label(ui, "执行间隔");
+                                        label(
+                                            ui,
+                                            if task.actions.is_some() {
+                                                "轮间等待"
+                                            } else {
+                                                "执行间隔"
+                                            },
+                                        );
                                         ui.horizontal(|ui| {
                                             ui.add(
                                                 egui::DragValue::new(&mut plan.interval_ms)
                                                     .range(10..=60000)
                                                     .suffix(" ms"),
                                             );
-                                            label(
-                                                ui,
-                                                &format!(
-                                                    "约 {:.2} 次 / 秒",
-                                                    1000. / plan.interval_ms as f64
-                                                ),
-                                            );
+                                            if task.actions.is_none() {
+                                                label(
+                                                    ui,
+                                                    &format!(
+                                                        "约 {:.2} 次 / 秒",
+                                                        1000. / plan.interval_ms as f64
+                                                    ),
+                                                );
+                                            }
                                         });
                                         ui.end_row();
-                                        label(ui, "按下时长");
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::DragValue::new(&mut plan.hold_ms)
-                                                    .range(0..=59999)
-                                                    .suffix(" ms"),
-                                            );
-                                            label(ui, "0 表示即时松开，时长须小于间隔");
-                                        });
-                                        ui.end_row();
+                                        if task.actions.is_none() {
+                                            label(ui, "按下时长");
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::DragValue::new(&mut plan.hold_ms)
+                                                        .range(0..=59999)
+                                                        .suffix(" ms"),
+                                                );
+                                                label(ui, "0 表示即时松开，时长须小于间隔");
+                                            });
+                                            ui.end_row();
+                                        }
                                         label(ui, "执行上限");
                                         ui.horizontal(|ui| {
                                             if choice(ui, "定次", plan.count.is_some()) {
@@ -739,6 +805,7 @@ impl eframe::App for App {
                 });
                 self.dialogs(ui.ctx());
                 if before != self.cfg {
+                    self.validation = self.cfg.validate();
                     if !armed {
                         self.status = Status {
                             logs: self.status.logs.clone(),
@@ -750,8 +817,8 @@ impl eframe::App for App {
                         self.saved = "等待保存".into();
                     }
                 }
-                let valid = self.cfg.validate();
-                let msg = if let Err(e) = &valid {
+                let valid = &self.validation;
+                let msg = if let Err(e) = valid {
                     e.as_str()
                 } else if self.status.message.is_empty() {
                     "启用后切到目标窗口，按任务热键开始。失焦后需手动恢复。"
@@ -763,6 +830,7 @@ impl eframe::App for App {
                         .add_enabled(
                             valid.is_ok()
                                 && !armed
+                                && self.editor.is_none()
                                 && self.recording.is_none()
                                 && self.windows.is_none(),
                             Button::new(

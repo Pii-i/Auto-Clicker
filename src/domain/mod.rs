@@ -1,7 +1,7 @@
 //! v1 配置契约，时间均为整数毫秒。ID 在各自的父级内唯一。
 mod validation;
 use serde::{Deserialize, Serialize};
-pub use validation::{ConfigError, MAX_BYTES};
+pub use validation::{ConfigError, MAX_BYTES, validate_sequence};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]

@@ -67,7 +67,13 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code >= 0 {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
             if !k.flags.contains(LLKHF_INJECTED) {
-                edge(k.vkCode, !k.flags.contains(LLKHF_UP))
+                let key = match k.vkCode {
+                    160 | 161 => 16,
+                    162 | 163 => 17,
+                    164 | 165 => 18,
+                    v => v,
+                };
+                edge(key, !k.flags.contains(LLKHF_UP))
             }
         }
         CallNextHookEx(None, code, w, l)
@@ -103,15 +109,21 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 pub struct Hooks(Vec<HHOOK>);
 impl Hooks {
-    pub fn install(cfg: &Workspace) -> Result<Self, String> {
+    pub fn install(cfg: &Workspace, only: Option<usize>) -> Result<Self, String> {
         let mut state = Edges::default();
         for (i, t) in cfg.tasks.iter().enumerate() {
+            if only.is_some_and(|j| j != i) {
+                continue;
+            }
             if t.while_held || matches!(t.toggle.key, Key::Side1 | Key::Side2) {
                 let key = vk(t.toggle.key);
                 state.triggers.insert(key, (i, t.while_held));
                 state.watched.insert(key);
             }
-            if t.plan.hold_ms > 0 {
+            if t.actions.is_some() {
+                let program = crate::sequence::Program::compile(cfg, t.id)?;
+                state.watched.extend(program.keys.into_iter().map(vk));
+            } else if t.plan.hold_ms > 0 {
                 state.watched.insert(vk(t.plan.button));
             }
         }

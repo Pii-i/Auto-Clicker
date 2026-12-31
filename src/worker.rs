@@ -1,5 +1,6 @@
 use crate::{
     platform::{Control, Hotkeys, NativeInput, Target, hooks, modifier_down},
+    sequence::{Cursor, Program, Progress, Step},
     workspace::Workspace,
 };
 use pulse::scheduler::{
@@ -69,6 +70,12 @@ pub struct Job {
 }
 impl Job {
     pub fn arm(config: Workspace, ctx: eframe::egui::Context) -> Self {
+        Self::spawn(config, ctx, None)
+    }
+    pub fn trial(config: Workspace, ctx: eframe::egui::Context, i: usize) -> Self {
+        Self::spawn(config, ctx, Some(i))
+    }
+    fn spawn(config: Workspace, ctx: eframe::egui::Context, only: Option<usize>) -> Self {
         crate::platform::tray::STOP.store(false, std::sync::atomic::Ordering::Release);
         let (stop, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(Status::default()));
@@ -92,7 +99,7 @@ impl Job {
                 ctx.request_repaint()
             };
             let session = std::time::Instant::now();
-            status.message = run(&config, rx, &mut status, &report);
+            status.message = run(&config, rx, &mut status, &report, only);
             status.log(session.elapsed(), &status.message.clone());
             for r in &mut status.rows {
                 r.countdown = Duration::ZERO;
@@ -126,17 +133,24 @@ impl Drop for Job {
 }
 
 struct Active {
+    sequence: Option<Cursor>,
     rate: Rate,
     window: Target,
     clicks: Clicks,
     focus_pause: bool,
 }
+impl Active {
+    fn cleanup(&mut self, now: Duration) -> Result<(), pulse::input::SendError> {
+        if let Some(c) = &mut self.sequence {
+            c.clear(now, &mut NativeInput)?
+        }
+        self.clicks.release(now, &mut NativeInput)
+    }
+}
 impl Drop for Active {
     fn drop(&mut self) {
         // 线程异常展开期间的最后一次释放尝试。
-        if self.clicks.held() {
-            let _ = self.clicks.release(Duration::ZERO, &mut NativeInput);
-        }
+        let _ = self.cleanup(Duration::ZERO);
     }
 }
 #[derive(Default)]
@@ -163,8 +177,29 @@ fn run(
     rx: Receiver<()>,
     status: &mut Status,
     report: &impl Fn(&Status),
+    only: Option<usize>,
 ) -> String {
-    let keys = match Hotkeys::register(cfg) {
+    let mut programs = vec![];
+    for t in &cfg.tasks {
+        programs.push(if t.actions.is_some() {
+            match Program::compile(cfg, t.id) {
+                Ok(p) => Some(Arc::new(p)),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        })
+    }
+    let ready = |i: usize, w: Target, held: &HashSet<pulse::domain::Key>| {
+        if let Some(p) = &programs[i] {
+            Target::current() == Some(w)
+                && (!p.pointer || w.ready_with(pulse::domain::Key::Left, held))
+                && p.keys.iter().all(|k| w.ready_with(*k, held))
+        } else {
+            w.ready_with(cfg.tasks[i].plan.button, held)
+        }
+    };
+    let keys = match Hotkeys::register(cfg, only) {
         Ok(k) => k,
         Err(e) => return e,
     };
@@ -200,14 +235,14 @@ fn run(
                         // 失焦任务在原窗口内显式恢复。全局暂停与失焦状态独立保存。
                         let recoverable = runs.iter().enumerate().any(|(i, r)| {
                             r.as_ref().is_some_and(|a| {
-                                a.focus_pause && a.window.ready(cfg.tasks[i].plan.button)
+                                a.focus_pause && ready(i, a.window, &HashSet::new())
                             })
                         });
                         if !global && recoverable && runs.iter().flatten().all(|a| a.focus_pause) {
                             for (i, r) in runs.iter_mut().enumerate() {
                                 if let Some(a) = r
                                     && a.focus_pause
-                                    && a.window.ready(cfg.tasks[i].plan.button)
+                                    && ready(i, a.window, &HashSet::new())
                                 {
                                     a.focus_pause = false;
                                     a.clicks.resume(now);
@@ -231,11 +266,17 @@ fn run(
                         }
                     }
                     Control::Toggle(i) | Control::Release(i) => {
+                        if only.is_some_and(|j| j != i) {
+                            continue;
+                        }
                         if let Some(mut a) = runs[i].take() {
-                            if let Err(e) = a.clicks.release(now, &mut backend) {
+                            if let Err(e) = a.cleanup(now) {
                                 return e.to_string();
                             }
                             status.rows[i].state = "停止";
+                            if only.is_some() {
+                                return "试运行已停止".into();
+                            }
                             status.message = "任务已停止，可按热键重新启动".into();
                             continue;
                         }
@@ -247,10 +288,10 @@ fn run(
                             continue;
                         }
                         let entry = &cfg.tasks[i];
-                        let plan = entry.plan;
-                        let Some(window) = Target::current()
-                            .filter(|w| w.ready(plan.button) && w.matches(entry.target.as_ref()))
-                        else {
+                        let plan = entry.timing();
+                        let Some(window) = Target::current().filter(|w| {
+                            ready(i, *w, &HashSet::new()) && w.matches(entry.target.as_ref())
+                        }) else {
                             status.message =
                                 format!("{} 未启动，请检查绑定、前台窗口和按键状态", entry.name);
                             status.log(now, &status.message.clone());
@@ -267,6 +308,7 @@ fn run(
                         status.message = window.title();
                         status.rows[i] = Row::default();
                         runs[i] = Some(Active {
+                            sequence: programs[i].clone().map(Cursor::new),
                             rate: Rate::default(),
                             window,
                             clicks,
@@ -275,7 +317,7 @@ fn run(
                     }
                 }
             }
-            let held: HashSet<_> = runs
+            let mut held: HashSet<_> = runs
                 .iter()
                 .enumerate()
                 .filter_map(|(i, a)| {
@@ -285,6 +327,19 @@ fn run(
                 })
                 .collect();
             let mut used = held.clone();
+            let mut exclusive = false;
+            for a in runs.iter().flatten() {
+                if let Some(c) = &a.sequence
+                    && c.running
+                {
+                    held.extend(&c.held);
+                    used.extend(&c.program.keys);
+                    if c.program.pointer {
+                        used.extend(mouse_keys())
+                    }
+                    exclusive |= c.program.exclusive();
+                }
+            }
             for offset in 0..runs.len() {
                 let i = (turn + offset) % runs.len();
                 let Some(a) = &mut runs[i] else { continue };
@@ -294,7 +349,7 @@ fn run(
                 let plan = cfg.tasks[i].plan;
                 let released = cfg.tasks[i].while_held && !hooks::pressed(cfg.tasks[i].toggle.key);
                 if released || !a.window.alive() {
-                    if let Err(e) = a.clicks.release(now, &mut backend) {
+                    if let Err(e) = a.cleanup(now) {
                         return e.to_string();
                     }
                     runs[i] = None;
@@ -307,19 +362,27 @@ fn run(
                 }
                 row.remaining = a.clicks.time_left(now);
                 if a.clicks.expired(now) {
-                    if let Err(e) = a.clicks.release(now, &mut backend) {
+                    if let Err(e) = a.cleanup(now) {
                         return e.to_string();
                     }
                     runs[i] = None;
                     row.state = "完成";
                     continue;
                 }
-                if !a.window.ready_with(plan.button, &held)
+                if !ready(i, a.window, &held)
                     || !a.window.caption_matches(cfg.tasks[i].target.as_ref())
                 {
                     a.focus_pause = true;
                 }
                 if global || a.focus_pause {
+                    if let Some(c) = &mut a.sequence
+                        && c.running
+                    {
+                        if let Err(e) = c.clear(now, &mut backend) {
+                            return e.to_string();
+                        }
+                        status.message = "宏已中断，恢复时将从本轮开头重放".into();
+                    }
                     if let Err(e) = a.clicks.pause(now, &mut backend) {
                         return e.to_string();
                     }
@@ -331,16 +394,72 @@ fn run(
                 } else {
                     "倒计时"
                 };
-                if !a.clicks.held() && modifier_down() {
+                if !a.clicks.held()
+                    && !a.sequence.as_ref().is_some_and(|c| c.running)
+                    && modifier_down()
+                {
                     continue;
                 }
                 let at = clock.now();
+                if let Some(c) = &mut a.sequence {
+                    if !c.running {
+                        let wait = a.clicks.remaining(at);
+                        if !wait.is_zero() {
+                            delay = delay.min(wait);
+                            continue;
+                        }
+                        if exclusive || !claim(&c.program, &mut used) {
+                            row.skipped += 1;
+                            a.clicks
+                                .resume(at + Duration::from_millis(plan.interval_ms.into()));
+                            continue;
+                        }
+                        exclusive |= c.program.exclusive();
+                    }
+                    if at < c.due {
+                        delay = delay.min(c.due - at);
+                        continue;
+                    }
+                    if matches!(
+                        c.program.steps.get(c.index),
+                        Some(Step::Input(
+                            pulse::input::Event::Down(_)
+                                | pulse::input::Event::Move(..)
+                                | pulse::input::Event::Scroll(_)
+                        ))
+                    ) && !budget.admit(at)
+                    {
+                        continue;
+                    }
+                    match c.advance(at, &mut backend) {
+                        Err(e) => return e.to_string(),
+                        Ok(Progress::Stop) => {
+                            row.state = "完成";
+                            runs[i] = None;
+                        }
+                        Ok(Progress::Round) => {
+                            a.clicks.finish_sequence(at);
+                            row.count = a.clicks.count();
+                            row.cps = a.rate.measure(at, true);
+                            if a.clicks.finished() {
+                                row.state = "完成";
+                                runs[i] = None;
+                            }
+                        }
+                        Ok(Progress::More) => {
+                            delay = delay.min(c.due.saturating_sub(clock.now()));
+                        }
+                    }
+                    continue;
+                }
                 let wait = a.clicks.remaining(at);
                 if !wait.is_zero() {
                     delay = delay.min(wait);
                     continue;
                 }
-                if !a.clicks.held() && !reserve(&mut used, plan.button, &mut budget, at) {
+                if !a.clicks.held()
+                    && (exclusive || !reserve(&mut used, plan.button, &mut budget, at))
+                {
                     row.skipped += 1;
                     a.clicks
                         .resume(at + Duration::from_millis(plan.interval_ms.into()));
@@ -362,6 +481,14 @@ fn run(
                     runs[i] = None;
                 } else {
                     delay = delay.min(a.clicks.remaining(clock.now()))
+                }
+            }
+            if let Some(i) = only {
+                if runs[i].is_none() && status.rows[i].state != "就绪" {
+                    return format!("试运行结束 · {}", status.rows[i].state);
+                }
+                if runs[i].is_none() && now > Duration::from_secs(60) {
+                    return "等待触发超时，已释放热键".into();
                 }
             }
             turn = (turn + 1) % runs.len();
@@ -389,13 +516,30 @@ fn run(
     })();
     let mut failed = false;
     for a in runs.iter_mut().flatten() {
-        failed |= a.clicks.release(clock.now(), &mut backend).is_err();
+        failed |= a.cleanup(clock.now()).is_err();
     }
     if failed {
         "输出键释放失败，请手动按下并松开对应键".into()
     } else {
         result
     }
+}
+fn mouse_keys() -> [pulse::domain::Key; 5] {
+    use pulse::domain::Key::*;
+    [Left, Right, Middle, Side1, Side2]
+}
+fn claim(program: &Program, used: &mut HashSet<pulse::domain::Key>) -> bool {
+    if program.exclusive() && !used.is_empty()
+        || !program.keys.is_disjoint(used)
+        || program.pointer && mouse_keys().iter().any(|k| used.contains(k))
+    {
+        return false;
+    }
+    used.extend(&program.keys);
+    if program.pointer {
+        used.extend(mouse_keys())
+    }
+    true
 }
 fn reserve(
     used: &mut HashSet<pulse::domain::Key>,
@@ -408,6 +552,22 @@ fn reserve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn macro_reservations_are_atomic() {
+        use pulse::domain::Key;
+        let mut used = HashSet::from([Key::Left]);
+        let mut p = Program::default();
+        p.keys.insert(Key::Keyboard(65));
+        p.pointer = true;
+        assert!(!claim(&p, &mut used));
+        assert_eq!(used.len(), 1);
+        p.pointer = false;
+        assert!(claim(&p, &mut used));
+        assert!(!claim(&p, &mut used));
+        let mut chord = Program::default();
+        chord.keys.insert(Key::Keyboard(17));
+        assert!(!claim(&chord, &mut used));
+    }
     #[test]
     fn rolling_rate_counts_completions_in_last_second() {
         let mut rate = Rate::default();

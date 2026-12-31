@@ -48,10 +48,17 @@ pub enum Control {
 }
 pub struct Hotkeys(Vec<i32>, hooks::Hooks, usize);
 impl Hotkeys {
-    pub fn register(config: &Workspace) -> Result<Self, String> {
+    pub fn register(config: &Workspace, only: Option<usize>) -> Result<Self, String> {
         config.validate()?;
-        let mut keys = Self(vec![], hooks::Hooks::install(config)?, config.tasks.len());
+        let mut keys = Self(
+            vec![],
+            hooks::Hooks::install(config, only)?,
+            config.tasks.len(),
+        );
         for (index, h) in config.bindings().enumerate() {
+            if index >= 2 && only.is_some_and(|i| i != index - 2) {
+                continue;
+            }
             if index >= 2
                 && (config.tasks[index - 2].while_held || matches!(h.key, Key::Side1 | Key::Side2))
             {
@@ -142,9 +149,6 @@ impl Target {
         }
         pid == self.1
     }
-    pub fn ready(self, key: Key) -> bool {
-        self.ready_with(key, &std::collections::HashSet::new())
-    }
     pub fn ready_with(self, key: Key, held: &std::collections::HashSet<Key>) -> bool {
         let free = |k| {
             if held.contains(&k) {
@@ -176,6 +180,41 @@ pub fn modifier_down() -> bool {
         .any(|key| unsafe { GetAsyncKeyState(key.0.into()) < 0 })
 }
 pub struct NativeInput;
+fn mouse_event(e: &Event) -> Result<MOUSEINPUT, SendError> {
+    use pulse::domain::Position;
+    let invalid = || SendError {
+        sent: 0,
+        reason: "鼠标坐标或滚轮参数无效".into(),
+    };
+    let mut mouse = MOUSEINPUT::default();
+    match e {
+        Event::Scroll(n) => {
+            mouse.dwFlags = MOUSEEVENTF_WHEEL;
+            mouse.mouseData = n.checked_mul(120).ok_or_else(invalid)? as u32;
+        }
+        Event::Move(Position::Relative, x, y) => {
+            mouse.dwFlags = MOUSEEVENTF_MOVE;
+            mouse.dx = *x;
+            mouse.dy = *y;
+        }
+        Event::Move(Position::Absolute, x, y) => {
+            let axis = |p: i32, origin, size| {
+                // 在整个虚拟桌面（含负原点）内归一化物理像素坐标。
+                let (start, len) = unsafe { (GetSystemMetrics(origin), GetSystemMetrics(size)) };
+                let offset = p as i64 - start as i64;
+                if len < 2 || offset < 0 || offset >= len as i64 {
+                    return Err(invalid());
+                }
+                Ok((offset * 65535 / (len as i64 - 1)) as i32)
+            };
+            mouse.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            mouse.dx = axis(*x, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN)?;
+            mouse.dy = axis(*y, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN)?;
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(mouse)
+}
 impl InputBackend for NativeInput {
     fn send(&mut self, _: Duration, events: &[Event]) -> Result<(), SendError> {
         let mut batch = [INPUT::default(); 2];
@@ -186,6 +225,15 @@ impl InputBackend for NativeInput {
             });
         }
         for (slot, event) in batch.iter_mut().zip(events) {
+            if matches!(event, Event::Move(..) | Event::Scroll(_)) {
+                *slot = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: mouse_event(event)?,
+                    },
+                };
+                continue;
+            }
             if let Event::Up(k) = event
                 && events.len() == 1
                 && hooks::physical(*k)

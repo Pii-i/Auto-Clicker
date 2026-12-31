@@ -33,6 +33,10 @@ impl Binding {
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     #[serde(default)]
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<pulse::domain::Action>>,
+    #[serde(default)]
     pub target: Option<Binding>,
     #[serde(default)]
     pub delay_ms: Option<u32>,
@@ -43,6 +47,13 @@ pub struct Entry {
     pub toggle: Hotkey,
 }
 impl Entry {
+    pub fn timing(&self) -> Plan {
+        let mut plan = self.plan;
+        if self.actions.is_some() {
+            plan.hold_ms = 0
+        }
+        plan
+    }
     pub fn delay(&self) -> u32 {
         self.delay_ms
             .unwrap_or(if self.while_held { 0 } else { 300 })
@@ -64,6 +75,8 @@ impl Default for Workspace {
             minimize_to_tray: false,
             settings: Settings::default(),
             tasks: vec![Entry {
+                id: 1,
+                actions: None,
                 target: None,
                 delay_ms: None,
                 while_held: false,
@@ -79,6 +92,11 @@ impl Default for Workspace {
 }
 pub fn key_name(key: Key) -> String {
     match key {
+        Key::Keyboard(16) => "Shift".into(),
+        Key::Keyboard(17) => "Ctrl".into(),
+        Key::Keyboard(18) => "Alt".into(),
+        Key::Keyboard(13) => "Enter".into(),
+        Key::Keyboard(9) => "Tab".into(),
         Key::Keyboard(32) => "空格".into(),
         Key::Keyboard(v @ 96..=105) => format!("Num {}", v - 96),
         Key::Keyboard(v @ 112..=122) => format!("F{}", v - 111),
@@ -101,6 +119,21 @@ pub fn hotkey(h: &Hotkey) -> String {
     parts.join(" + ")
 }
 impl Workspace {
+    pub fn referenced(&self, index: usize) -> bool {
+        use pulse::domain::{Action, Op};
+        fn contains(list: &[Action], id: u64) -> bool {
+            list.iter().any(|a| match &a.op {
+                Op::Call(other) => *other == id,
+                Op::Loop { actions, .. } => contains(actions, id),
+                _ => false,
+            })
+        }
+        self.tasks.iter().any(|t| {
+            t.actions
+                .as_ref()
+                .is_some_and(|a| contains(a, self.tasks[index].id))
+        })
+    }
     pub fn bindings(&self) -> impl Iterator<Item = &Hotkey> {
         [&self.settings.emergency, &self.settings.pause]
             .into_iter()
@@ -110,13 +143,33 @@ impl Workspace {
         if self.tasks.len() >= 16 {
             return;
         }
-        let Some(v) = (112..=122).rev().chain(65..=90).find(|v| {
-            let key = Key::Keyboard(*v);
-            self.bindings().all(|h| h.key != key) && self.tasks.iter().all(|t| t.plan.button != key)
-        }) else {
+        let mut occupied = HashSet::new();
+        for t in &self.tasks {
+            if t.actions.is_some()
+                && let Ok(program) = crate::sequence::Program::compile(self, t.id)
+            {
+                occupied.extend(program.keys);
+            } else {
+                occupied.insert(t.plan.button);
+            }
+        }
+        let Some(v) = (112..=122)
+            .rev()
+            .chain(65..=90)
+            .chain(48..=57)
+            .chain(96..=105)
+            .find(|v| {
+                let key = Key::Keyboard(*v);
+                self.bindings().all(|h| h.key != key) && !occupied.contains(&key)
+            })
+        else {
             return;
         };
         self.tasks.push(Entry {
+            id: (1..=17)
+                .find(|id| self.tasks.iter().all(|t| t.id != *id))
+                .unwrap_or(17),
+            actions: None,
             target: None,
             delay_ms: None,
             while_held: false,
@@ -138,6 +191,7 @@ impl Workspace {
             return index;
         }
         let mut copy = self.tasks[index].clone();
+        copy.id = self.tasks[old].id;
         copy.name = format!("{} 副本", copy.name.chars().take(27).collect::<String>());
         copy.toggle = self.tasks[old].toggle.clone();
         self.tasks[old] = copy;
@@ -169,7 +223,11 @@ impl Workspace {
                 return Err(format!("热键重复：{}", hotkey(h)));
             }
         }
+        let mut ids = HashSet::new();
         for (i, t) in self.tasks.iter().enumerate() {
+            if t.id == 0 || !ids.insert(t.id) {
+                return Err("任务编号重复或无效".into());
+            }
             if t.delay() > 3_600_000 {
                 return Err("启动延迟最多一小时".into());
             }
@@ -182,7 +240,7 @@ impl Workspace {
             }) {
                 return Err("窗口绑定无效，请重新选择".into());
             }
-            if t.plan.hold_ms >= t.plan.interval_ms {
+            if t.actions.is_none() && t.plan.hold_ms >= t.plan.interval_ms {
                 return Err(format!("{} 的按下时长须小于执行间隔", t.name));
             }
             if t.while_held && !t.toggle.modifiers.is_empty() {
@@ -190,12 +248,15 @@ impl Workspace {
             }
             if t.name.trim().is_empty()
                 || t.name.chars().count() > 30
-                || Clicks::new(t.plan, Duration::ZERO).is_none()
+                || Clicks::new(t.timing(), Duration::ZERO).is_none()
                 || t.plan.count.is_some_and(|n| n > 1_000_000)
             {
                 return Err(format!("请检查任务 {} 的名称和参数", i + 1));
             }
-            if self.bindings().any(|h| h.key == t.plan.button) {
+            if t.actions.is_some() {
+                crate::sequence::Program::compile(self, t.id)
+                    .map_err(|e| format!("{} · {e}", t.name))?;
+            } else if self.bindings().any(|h| h.key == t.plan.button) {
                 return Err(format!("{} 的输出与热键主键冲突", t.name));
             }
         }
@@ -208,10 +269,15 @@ pub fn path() -> Option<PathBuf> {
 }
 pub fn load(file: &Path) -> io::Result<Workspace> {
     let bytes = fs::read(file)?;
-    if bytes.len() > 65536 {
+    if bytes.len() > pulse::domain::MAX_BYTES {
         return Err(io::Error::other("工作区过大"));
     }
-    let data: Workspace = serde_json::from_slice(&bytes)?;
+    let mut data: Workspace = serde_json::from_slice(&bytes)?;
+    if data.tasks.iter().all(|t| t.id == 0 && t.actions.is_none()) {
+        for (i, t) in data.tasks.iter_mut().enumerate() {
+            t.id = i as u64 + 1;
+        }
+    }
     data.validate().map_err(io::Error::other)?;
     Ok(data)
 }
@@ -222,7 +288,11 @@ pub fn save(file: &Path, data: &Workspace) -> io::Result<()> {
     }
     let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
     let mut out = fs::File::create(&tmp)?;
-    out.write_all(&serde_json::to_vec_pretty(data)?)?;
+    let bytes = serde_json::to_vec_pretty(data)?;
+    if bytes.len() > pulse::domain::MAX_BYTES {
+        return Err(io::Error::other("工作区超过 4 MiB"));
+    }
+    out.write_all(&bytes)?;
     out.sync_all()?;
     drop(out);
     if file.exists() {

@@ -180,6 +180,12 @@ fn binding(h: &Hotkey, p: &str, seen: &mut HashSet<(Vec<Modifier>, Key)>) -> Res
 }
 
 // 每个动作组须独立配平。调用及循环不能暗中释放外层持有的键。
+pub fn validate_sequence(
+    list: &[Action],
+    blocked: &HashSet<Key>,
+) -> std::result::Result<(), ConfigError> {
+    actions(list, "动作", blocked, &mut HashSet::new(), &mut 0, 0)
+}
 fn actions(
     list: &[Action],
     path: &str,

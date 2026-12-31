@@ -66,6 +66,11 @@ impl Clicks {
     pub fn count(&self) -> u32 {
         self.done
     }
+    /// 宏按完整序列计数，在一轮结束后等待任务设定的间隔。
+    pub fn finish_sequence(&mut self, now: Duration) {
+        self.complete();
+        self.next = now + Duration::from_millis(self.plan.interval_ms.into());
+    }
     /// 暂停时保留启动倒计时，不与后续点击间隔混用。
     pub fn startup_left(&self, now: Duration) -> Duration {
         self.start.saturating_sub(self.paused_at.unwrap_or(now))
