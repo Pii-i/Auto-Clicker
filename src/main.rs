@@ -1,6 +1,7 @@
 mod editor;
 mod platform;
 mod sequence;
+mod sound;
 mod ui;
 mod worker;
 mod workspace;

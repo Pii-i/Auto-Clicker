@@ -601,6 +601,22 @@ fn reserve(
     used.insert(key) && budget.admit(at)
 }
 #[cfg(test)]
+impl Job {
+    // Exercise the real UI snapshot path without installing hooks or sending input.
+    pub(crate) fn mock_run(run: impl FnOnce(Arc<Mutex<Status>>) + Send + 'static) -> Self {
+        let (stop, _) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(Status::default()));
+        let sink = latest.clone();
+        let thread = std::thread::spawn(move || run(sink));
+        Self {
+            stop,
+            latest,
+            thread: Some(thread),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

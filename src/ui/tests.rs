@@ -14,14 +14,18 @@ struct Screen {
 impl Screen {
     fn new() -> Self {
         Self {
-            ctx: Default::default(),
+            ctx: {
+                let ctx = egui::Context::default();
+                theme(&ctx);
+                ctx
+            },
             app: App::from_path(None),
         }
     }
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
         let raw = RawInput {
             events,
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100., 830.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(760., 640.))),
             ..Default::default()
         };
         let mut out = self.ctx.run_ui(raw, |ui| {
@@ -243,7 +247,11 @@ fn e14_applied_macro_survives_restart() {
     ));
     let file = dir.join("workspace.json");
     let mut s = Screen {
-        ctx: Default::default(),
+        ctx: {
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            ctx
+        },
         app: App::from_path(Some(file.clone())),
     };
     s.app.cfg.tasks[0].plan.count = Some(3);
@@ -272,4 +280,243 @@ fn game_mode_switch() {
     s.pos("40 ms · 分开发送按下和松开");
     s.click("游戏兼容模式");
     assert_eq!(s.app.cfg.tasks[0].timing().interval_ms, 10);
+}
+
+#[test]
+fn tab_change_resolves_macro_draft() {
+    let mut s = Screen::new();
+    s.click("宏编辑器");
+    s.click("等待");
+    s.click("运行日志");
+    s.click("取消");
+    assert!(s.app.editor.is_some());
+    assert!(!s.app.show_log);
+    s.click("运行日志");
+    s.click("保存并切换");
+    assert!(s.app.show_log);
+    assert!(s.app.editor.is_none());
+    let saved = s.app.cfg.clone();
+    assert_eq!(saved.tasks[0].actions.as_ref().unwrap().len(), 2);
+    s.click("宏编辑器");
+    s.click("等待");
+    s.click("任务管理");
+    s.click("放弃并切换");
+    assert!(s.app.editor.is_none());
+    assert_eq!(saved, s.app.cfg);
+}
+
+#[test]
+fn sound_defaults_and_controls() {
+    let mut s = Screen::new();
+    let cfg = &s.app.cfg.sound;
+    assert!(cfg.enabled && cfg.ui && !cfg.clicks);
+    assert_eq!(cfg.volume, [30, 30]);
+    s.click("音效");
+    s.click("木鱼");
+    s.click("连点反馈音效");
+    s.click("完成");
+    assert!(!s.app.sounds);
+    assert!(s.app.cfg.sound.clicks);
+    assert_eq!(s.app.cfg.sound.pack, crate::sound::Pack::Wood);
+    let json = serde_json::to_string(&s.app.cfg).unwrap();
+    assert_eq!(serde_json::from_str::<Workspace>(&json).unwrap(), s.app.cfg);
+}
+
+#[test]
+fn compact_chinese_layout() {
+    let mut s = Screen::new();
+    fonts(&s.ctx);
+    let left = s.pos("执行间隔");
+    let right = s.pos("按下时长");
+    assert!(right.x - left.x > 230. && (right.y - left.y).abs() < 1.);
+    for title in [
+        "全局急停",
+        "执行统计",
+        "全部停止",
+        "启用全部热键",
+        "关闭到托盘",
+        "开机自启",
+    ] {
+        let p = s.pos(title);
+        assert!(
+            (0.0..760.).contains(&p.x) && (0.0..640.).contains(&p.y),
+            "{title}: {p:?}"
+        );
+    }
+}
+
+#[test]
+fn independent_animation_clocks() {
+    assert_eq!(FEEDBACK_FRAME, Duration::from_millis(100));
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        let start = Instant::now() - Duration::from_millis(45);
+        assert!(progress(ui, start, 180.) >= 0.25);
+        assert_eq!(feedback_progress(ui, start, true), 0.);
+        assert_eq!(feedback_progress(ui, start - FEEDBACK_FRAME, true), 0.5);
+        assert_eq!(feedback_progress(ui, start - FEEDBACK_FRAME * 2, true), 1.);
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+#[ignore = "实时时序对照，单独以 release 模式运行，不发送系统输入"]
+fn scheduler_under_animation_load() {
+    use pulse::{
+        input::MockInput,
+        scheduler::click::{Clicks, Plan},
+    };
+    let mut s = Screen::new();
+    fonts(&s.ctx);
+    for _ in 1..16 {
+        s.app.cfg.add();
+    }
+    s.app.cfg.tasks[0].plan.interval_ms = 10;
+    s.frame(vec![]);
+    for animate in [false, true] {
+        let (send, receive) = std::sync::mpsc::channel();
+        s.app.job = Some(Job::mock_run(move |sink| {
+            let timer = crate::platform::timer::Timer::new().unwrap();
+            let mut input = MockInput::default();
+            let mut run = Clicks::new(
+                Plan {
+                    interval_ms: 10,
+                    count: Some(500),
+                    ..Default::default()
+                },
+                Duration::ZERO,
+            )
+            .unwrap();
+            let start = Instant::now();
+            let mut report = Duration::ZERO;
+            while !run.finished() {
+                let now = start.elapsed();
+                run.tick(now, &mut input).unwrap();
+                if now >= report {
+                    let mut status = sink.lock().unwrap();
+                    status.rows = vec![
+                        crate::worker::Row {
+                            state: "运行",
+                            count: run.count(),
+                            cps: 100,
+                            ..Default::default()
+                        };
+                        16
+                    ];
+                    report = now + FEEDBACK_FRAME;
+                }
+                let wait = run.remaining(start.elapsed());
+                if !run.finished() && !wait.is_zero() {
+                    assert!(timer.wait(wait));
+                }
+            }
+            let times: Vec<_> = input
+                .events
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| pair[0].0)
+                .collect();
+            send.send(times).unwrap();
+        }));
+        let mut frames = 0;
+        let timer = crate::platform::timer::Timer::new().unwrap();
+        let mut next = Instant::now();
+        while s.app.job.as_ref().is_some_and(|j| !j.done()) {
+            if animate {
+                if frames % 12 == 0 {
+                    s.app.tab_at = Instant::now();
+                }
+                let mut out = s.ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(760., 640.))),
+                        ..Default::default()
+                    },
+                    |ui| s.app.ui(ui, &mut eframe::Frame::_new_kittest()),
+                );
+                out.textures_delta.clear();
+                std::hint::black_box(s.ctx.tessellate(out.shapes, 1.));
+                frames += 1;
+            }
+            next += Duration::from_secs_f64(1. / 60.);
+            let wait = next.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                assert!(timer.wait(wait));
+            }
+        }
+        let times = receive.recv().unwrap();
+        assert_eq!(times.len(), 500);
+        let mut gaps: Vec<_> = times
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_secs_f64() * 1000.)
+            .collect();
+        gaps.sort_by(f64::total_cmp);
+        eprintln!(
+            "frames={frames} clicks={} CPS={:.3} p99={:.3}ms max={:.3}ms",
+            times.len(),
+            499. / (times[499] - times[0]).as_secs_f64(),
+            gaps[494],
+            gaps[498]
+        );
+        s.app.job = None;
+    }
+}
+
+#[test]
+fn animation_requests_immediate_frames_then_sleeps() {
+    let ctx = egui::Context::default();
+    let frame = |at: Instant| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let t = progress(ui, at, 200.);
+            tab_content(ui, t, |ui| {
+                ui.label("任务管理");
+            });
+        });
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let idle = Instant::now() - Duration::from_secs(1);
+    for _ in 0..4 {
+        frame(idle);
+    }
+    assert_eq!(frame(Instant::now()), Duration::ZERO);
+    for _ in 0..4 {
+        frame(idle);
+    }
+    assert!(frame(idle) > Duration::ZERO);
+}
+
+#[test]
+fn selected_task_meter_matches_limit() {
+    let mut s = Screen::new();
+    s.app.cfg.tasks[0].plan.count = Some(50);
+    s.frame(vec![]);
+    s.app.status.rows = vec![crate::worker::Row {
+        count: 17,
+        state: "运行",
+        ..Default::default()
+    }];
+    s.pos("17 / 50");
+    s.app.cfg.tasks[0].plan.count = None;
+    s.app.cfg.tasks[0].plan.duration_ms = Some(5000);
+    s.frame(vec![]);
+    s.app.status.rows = vec![crate::worker::Row {
+        remaining: Some(Duration::from_millis(1250)),
+        state: "运行",
+        ..Default::default()
+    }];
+    s.pos("75%");
+    s.app.cfg.tasks[0].plan.duration_ms = None;
+    s.pos("∞");
+}
+
+#[test]
+fn interval_rail_accepts_pointer_input() {
+    let mut s = Screen::new();
+    fonts(&s.ctx);
+    let p = s.pos("执行间隔") + egui::vec2(105., 24.);
+    let old = s.app.cfg.tasks[0].plan.interval_ms;
+    s.button(p, true);
+    s.button(p, false);
+    assert!(s.app.cfg.tasks[0].plan.interval_ms > old);
 }

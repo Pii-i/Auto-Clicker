@@ -1,5 +1,6 @@
 //! 宏草稿与已应用的任务配置分离。所有测试预览都只使用 MockInput。
 mod properties;
+use crate::ui::style::{GOLD, INK, MINT, PAPER, Pop, SKY, TINT, shell, title};
 use crate::{
     sequence::{Cursor, Program, Progress, Step},
     workspace::{Workspace, key_name},
@@ -12,9 +13,9 @@ use pulse::{
 };
 use std::{sync::Arc, time::Duration};
 
-const BLUE: C = C::from_rgb(136, 184, 255);
-const PANEL: C = C::from_rgb(27, 34, 47);
-const SUB: C = C::from_rgb(167, 183, 208);
+const BLUE: C = C::from_rgb(32, 87, 98);
+
+const SUB: C = C::from_rgb(65, 91, 99);
 #[derive(Clone, PartialEq)]
 struct Draft {
     actions: Vec<Action>,
@@ -43,6 +44,7 @@ fn number(actions: &mut [Action], next: &mut u64) {
     }
 }
 pub struct Editor {
+    initial: Vec<Action>,
     trial: Option<crate::worker::Job>,
     trial_dialog: bool,
     draft: Draft,
@@ -71,6 +73,7 @@ impl Editor {
             }]
         });
         Self {
+            initial: actions.clone(),
             trial: None,
             trial_dialog: false,
             draft: Draft {
@@ -179,6 +182,26 @@ impl Editor {
         );
         Ok(())
     }
+    pub fn trial(&self) -> Option<&crate::worker::Job> {
+        self.trial.as_ref()
+    }
+    pub fn modified(&self) -> bool {
+        self.initial != self.draft.actions
+    }
+    pub fn apply(&mut self, cfg: &mut Workspace, index: usize) -> bool {
+        let mut candidate = cfg.clone();
+        candidate.tasks[index].actions = Some(self.draft.actions.clone());
+        match candidate.validate() {
+            Ok(()) => {
+                *cfg = candidate;
+                true
+            }
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
     pub fn show(&mut self, ui: &mut Ui, cfg: &mut Workspace, index: usize) -> Option<Exit> {
         if let Some(job) = &self.trial {
             let done = job.done();
@@ -198,7 +221,7 @@ impl Editor {
                 }
             }
             if ui
-                .button(Text::new("全部停止并返回编辑器").color(C::LIGHT_RED))
+                .pop(Text::new("全部停止并返回编辑器").color(C::from_rgb(165, 42, 70)))
                 .clicked()
             {
                 job.stop()
@@ -211,37 +234,36 @@ impl Editor {
         }
         let mut result = None;
         ui.horizontal(|ui| {
-            ui.heading("宏编辑器");
-            ui.label(Text::new(&cfg.tasks[index].name).color(BLUE));
+            ui.label(title(ui, "宏编辑器", 17.));
+            ui.add_sized(
+                [120., 27.],
+                egui::Label::new(Text::new(&cfg.tasks[index].name).color(BLUE)).truncate(),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(Button::new(Text::new("  应用宏  ").color(C::BLACK)).fill(BLUE))
+                    .pop_enabled(
+                        true,
+                        Button::new(Text::new("  应用宏  ").color(C::BLACK)).fill(MINT),
+                    )
                     .clicked()
+                    && self.apply(cfg, index)
                 {
-                    let mut candidate = cfg.clone();
-                    candidate.tasks[index].actions = Some(self.draft.actions.clone());
-                    match candidate.validate() {
-                        Ok(()) => {
-                            *cfg = candidate;
-                            result = Some(Exit::Apply)
-                        }
-                        Err(e) => self.fail(e),
-                    }
+                    result = Some(Exit::Apply)
                 }
-                if ui.button("放弃草稿").clicked() {
+                if ui.pop("放弃草稿").clicked() {
                     result = Some(Exit::Discard)
                 }
-                if cfg.tasks[index].actions.is_some() && ui.button("恢复普通连点").clicked() {
+                if cfg.tasks[index].actions.is_some() && ui.pop("恢复普通连点").clicked() {
                     self.confirm = true
                 }
                 if ui
-                    .add_enabled(!self.redo.is_empty(), Button::new("重做"))
+                    .pop_enabled(!self.redo.is_empty(), Button::new("重做"))
                     .clicked()
                 {
                     self.history(false)
                 }
                 if ui
-                    .add_enabled(!self.undo.is_empty(), Button::new("撤销"))
+                    .pop_enabled(!self.undo.is_empty(), Button::new("撤销"))
                     .clicked()
                 {
                     self.history(true)
@@ -251,7 +273,7 @@ impl Editor {
         let old = self.draft.clone();
         let d = &mut self.draft;
         ui.horizontal(|ui| {
-            if !d.path.is_empty() && ui.button("返回上一级").clicked() {
+            if !d.path.is_empty() && ui.pop("返回上一级").clicked() {
                 d.selected = d.path.pop().unwrap_or(0);
             }
             ui.label(
@@ -266,51 +288,57 @@ impl Editor {
         });
         let list = level(&mut d.actions, &d.path);
         let width = ui.available_width();
-        let height = (ui.available_height() - 114.).max(320.);
+        let height = (ui.available_height() - 114.).max(290.);
         ui.horizontal_top(|ui| {
             panel(ui, 128., height, |ui| {
-                ui.strong("添加动作");
+                ui.label(title(ui, "添加动作", 15.));
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("library")
                     .max_height(height - 48.)
                     .show(ui, |ui| {
                         for (s, op) in templates(cfg, index) {
-                            if ui.add_sized([118., 28.], Button::new(s)).clicked() {
+                            if ui
+                                .pop_sized(
+                                    [118., 28.],
+                                    Button::new(s).fill(TINT).stroke(egui::Stroke::NONE),
+                                )
+                                .clicked()
+                            {
                                 list.push(Action { id: 0, op });
                                 d.selected = list.len() - 1;
                             }
                         }
                     });
             });
-            panel(ui, width - 536., height, |ui| {
+            panel(ui, width - 462., height, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(format!("动作序列  ·  {}", list.len()));
+                    ui.label(title(ui, format!("动作序列  ·  {}", list.len()), 14.));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let i = d.selected;
                         if ui
-                            .add_enabled(i < list.len(), Button::new("删除"))
+                            .pop_enabled(i < list.len(), Button::new("删除"))
                             .clicked()
                         {
                             list.remove(i);
                             d.selected = i.min(list.len().saturating_sub(1));
                         }
                         if ui
-                            .add_enabled(i < list.len(), Button::new("复制"))
+                            .pop_enabled(i < list.len(), Button::new("复制"))
                             .clicked()
                         {
                             list.insert(i + 1, list[i].clone());
                             d.selected = i + 1;
                         }
                         if ui
-                            .add_enabled(i + 1 < list.len(), Button::new("下移"))
+                            .pop_enabled(i + 1 < list.len(), Button::new("下移"))
                             .clicked()
                         {
                             list.swap(i, i + 1);
                             d.selected = i + 1;
                         }
                         if ui
-                            .add_enabled(i > 0 && i < list.len(), Button::new("上移"))
+                            .pop_enabled(i > 0 && i < list.len(), Button::new("上移"))
                             .clicked()
                         {
                             list.swap(i, i - 1);
@@ -341,15 +369,11 @@ impl Editor {
                                     grip.dnd_set_drag_payload(i);
                                     let title = describe(&a.op, cfg);
                                     if ui
-                                        .add_sized(
+                                        .pop_sized(
                                             [ui.available_width(), 34.],
-                                            Button::new(Text::new(&title).color(C::WHITE))
+                                            Button::new(Text::new(&title).color(INK))
                                                 .truncate()
-                                                .fill(if i == d.selected {
-                                                    C::from_rgb(40, 65, 102)
-                                                } else {
-                                                    C::from_rgb(17, 23, 34)
-                                                }),
+                                                .fill(if i == d.selected { SKY } else { PAPER }),
                                         )
                                         .on_hover_text(&title)
                                         .clicked()
@@ -378,8 +402,8 @@ impl Editor {
                     d.selected = to;
                 }
             });
-            panel(ui, 302., height, |ui| {
-                ui.strong("动作属性");
+            panel(ui, 260., height, |ui| {
+                ui.label(title(ui, "动作属性", 15.));
                 ui.separator();
                 if let Some(a) = list.get_mut(d.selected) {
                     ui.label(Text::new(describe(&a.op, cfg)).color(BLUE));
@@ -404,30 +428,45 @@ impl Editor {
             });
         });
         self.changed(old);
-        ui.horizontal(|ui| {
-            if ui.button("单步测试").clicked()
-                && let Err(e) = self.test(cfg, index, true)
-            {
-                self.fail(e)
-            }
-            if ui.button("预览一轮").clicked()
-                && let Err(e) = self.test(cfg, index, false)
-            {
-                self.fail(e)
-            }
-            if ui.button("实机试运行…").clicked() {
-                self.trial_dialog = true
-            }
-            ui.add(
-                egui::Label::new(Text::new(&self.notice).color(if self.error {
-                    C::LIGHT_RED
-                } else {
-                    SUB
-                }))
-                .truncate(),
-            )
-            .on_hover_text(&self.notice);
-        });
+        ui.add_space(3.);
+        let face = egui::Rect::from_min_size(
+            ui.next_widget_position(),
+            egui::vec2(ui.available_width(), 50.),
+        );
+        shell(ui.painter(), face, 25, 3.);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(face.shrink2(egui::vec2(11., 6.)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                if ui.pop("单步测试").clicked()
+                    && let Err(e) = self.test(cfg, index, true)
+                {
+                    self.fail(e)
+                }
+                if ui.pop("预览一轮").clicked()
+                    && let Err(e) = self.test(cfg, index, false)
+                {
+                    self.fail(e)
+                }
+                if ui
+                    .pop_enabled(true, Button::new("实机试运行…").fill(GOLD))
+                    .clicked()
+                {
+                    self.trial_dialog = true
+                }
+                ui.add(
+                    egui::Label::new(Text::new(&self.notice).color(if self.error {
+                        C::from_rgb(165, 42, 70)
+                    } else {
+                        SUB
+                    }))
+                    .truncate(),
+                )
+                .on_hover_text(&self.notice);
+            },
+        );
+        ui.advance_cursor_after_rect(face);
         if self.trial_dialog {
             let m=egui::Modal::new(egui::Id::unique("trial")).show(ui.ctx(),|ui|{
                 let t=&cfg.tasks[index];
@@ -438,7 +477,7 @@ impl Editor {
                 ui.label("试运行使用当前草稿，仅执行一次，不保存更改。单独测试按下或释放时会补齐另一半按键事件。");
                 ui.horizontal(|ui|{
                     for (single,title) in [(true,"启用选中动作"),(false,"启用完整一轮")]{
-                        if ui.button(title).clicked(){
+                        if ui.pop(title).clicked(){
                             match self.test_config(cfg,index,single).and_then(|test|{test.validate()?;Ok(test)}){
                                 Ok(test)=>{self.trial=Some(crate::worker::Job::trial(test,ui.ctx().clone(),index));self.error=false;}
                                 Err(e)=>self.fail(e),
@@ -446,7 +485,7 @@ impl Editor {
                             self.trial_dialog=false;
                         }
                     }
-                    if ui.button("取消").clicked(){self.trial_dialog=false}
+                    if ui.pop("取消").clicked(){self.trial_dialog=false}
                 });
             });
             if m.should_close() {
@@ -457,7 +496,7 @@ impl Editor {
             let m = egui::Modal::new(egui::Id::unique("remove_macro")).show(ui.ctx(), |ui| {
                 ui.label("恢复普通连点会移除此任务的宏序列。");
                 ui.horizontal(|ui| {
-                    if ui.button("移除宏").clicked() {
+                    if ui.pop("移除宏").clicked() {
                         let mut candidate = cfg.clone();
                         candidate.tasks[index].actions = None;
                         match candidate.validate() {
@@ -469,7 +508,7 @@ impl Editor {
                         }
                         self.confirm = false
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.pop("取消").clicked() {
                         self.confirm = false
                     }
                 });
@@ -483,9 +522,10 @@ impl Editor {
 }
 fn panel(ui: &mut Ui, width: f32, height: f32, draw: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(PANEL)
-        .corner_radius(12)
-        .inner_margin(13)
+        .fill(PAPER)
+        .corner_radius(19)
+        .stroke(egui::Stroke::new(2., INK))
+        .inner_margin(8)
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_width(width);

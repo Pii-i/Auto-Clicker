@@ -81,6 +81,8 @@ impl Entry {
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
     #[serde(default)]
+    pub sound: crate::sound::Settings,
+    #[serde(default)]
     pub minimize_to_tray: bool,
     version: u8,
     pub settings: Settings,
@@ -90,6 +92,7 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             version: 1,
+            sound: Default::default(),
             minimize_to_tray: false,
             settings: Settings::default(),
             tasks: vec![Entry {

@@ -1,3 +1,4 @@
+use crate::ui::style::Pop;
 use crate::workspace::{Workspace, key_name};
 use eframe::egui::{self, Ui};
 use pulse::domain::{Action, Key, Op, Position};
@@ -181,13 +182,13 @@ pub fn edit(ui: &mut Ui, op: &mut Op, cfg: &Workspace, index: usize) -> bool {
             });
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(keys.len() < 8, egui::Button::new("加键"))
+                    .pop_enabled(keys.len() < 8, egui::Button::new("加键"))
                     .clicked()
                 {
                     keys.push(Key::Keyboard(65))
                 }
                 if ui
-                    .add_enabled(keys.len() > 2, egui::Button::new("减键"))
+                    .pop_enabled(keys.len() > 2, egui::Button::new("减键"))
                     .clicked()
                 {
                     keys.pop();
@@ -197,7 +198,7 @@ pub fn edit(ui: &mut Ui, op: &mut Op, cfg: &Workspace, index: usize) -> bool {
         }
         Op::Loop { count, .. } => {
             ui.add(egui::DragValue::new(count).range(1..=10000).suffix(" 次"));
-            enter = ui.button("进入循环组编辑").clicked();
+            enter = ui.pop("进入循环组编辑").clicked();
         }
         Op::Call(id) => {
             egui::ComboBox::from_id_salt("call")

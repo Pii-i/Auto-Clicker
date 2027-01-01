@@ -6,7 +6,7 @@
 
 [快速上手](#快速上手) · [功能一览](#功能一览) · [使用指南](docs/GUIDE.md) · [性能实测](docs/MOUSE-FIX-REPORT.md) · [MIT 许可](LICENSE)
 
-<img src="docs/pulse.png" width="900" alt="Pulse 主界面，左侧为四个示例任务，右侧为左键每隔 100 毫秒点击一次、共点击 10 次的设置">
+<img src="docs/pulse-compact.png" width="760" alt="Pulse 任务管理页，左侧为任务和 CPS 采样，右侧为双列参数与热键设置">
 
 </div>
 
