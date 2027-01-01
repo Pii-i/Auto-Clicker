@@ -1,5 +1,5 @@
-use crate::platform::tray;
 use crate::platform::{capture, targets};
+use crate::platform::{startup, tray};
 use crate::worker::{Job, Status};
 use crate::workspace::{self, Workspace, hotkey, key_name};
 use eframe::egui::{self, Button, Color32 as C, Frame, RichText as Text, Ui};
@@ -49,6 +49,8 @@ pub fn open() -> eframe::Result {
     )
 }
 struct App {
+    autostart: bool,
+    startup_error: Option<String>,
     validation: Result<(), String>,
     editor: Option<crate::editor::Editor>,
     recording: Option<(&'static str, usize)>,
@@ -145,7 +147,13 @@ impl App {
         }
     }
     fn new() -> Self {
-        Self::from_path(workspace::path())
+        let mut app = Self::from_path(workspace::path());
+        tray::hide_on_close(app.cfg.minimize_to_tray);
+        match startup::enabled() {
+            Ok(value) => app.autostart = value,
+            Err(e) => app.startup_error = Some(format!("无法读取开机自启动设置：{e}")),
+        }
+        app
     }
     fn from_path(path: Option<std::path::PathBuf>) -> Self {
         let mut saved = "本地工作区".to_owned();
@@ -179,6 +187,8 @@ impl App {
             }
         });
         Self {
+            autostart: false,
+            startup_error: None,
             validation: cfg.validate(),
             recording: None,
             editor: None,
@@ -382,10 +392,20 @@ impl eframe::App for App {
                         self.show_log = !self.show_log
                     }
                     if tray::available() {
-                        ui.checkbox(&mut self.cfg.minimize_to_tray, "最小化到托盘");
-                        tray::minimize(self.cfg.minimize_to_tray);
+                        ui.checkbox(&mut self.cfg.minimize_to_tray, "关闭到托盘")
+                            .on_hover_text("点击 × 隐藏到系统托盘，点击 − 最小化到任务栏。右键托盘图标可退出。");
+                        tray::hide_on_close(self.cfg.minimize_to_tray);
                     } else {
                         label(ui, "托盘不可用")
+                    }
+                    let mut requested=self.autostart;
+                    if ui.checkbox(&mut requested,"开机自启动")
+                        .on_hover_text("当前用户登录 Windows 时打开 Pulse，不自动启用热键或执行任务")
+                        .changed(){
+                        match startup::set(requested){
+                            Ok(actual)=>{self.autostart=actual;self.startup_error=None;}
+                            Err(e)=>self.startup_error=Some(format!("设置开机自启动失败：{e}")),
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -900,7 +920,11 @@ impl eframe::App for App {
                     )
                     .on_hover_text(msg);
                 });
-                label(ui, &self.saved);
+                if let Some(message)=&self.startup_error {
+                    ui.colored_label(RED,message);
+                }else{
+                    label(ui, &self.saved);
+                }
             });
         if let Some(at) = self.dirty {
             if at.elapsed() >= Duration::from_millis(450) {

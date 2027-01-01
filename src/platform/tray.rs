@@ -8,6 +8,7 @@ pub static STOP: AtomicBool = AtomicBool::new(false);
 const CALLBACK: u32 = WM_APP + 142;
 thread_local! {
  static HIDE:Cell<bool>=const{Cell::new(false)};
+ static EXITING:Cell<bool>=const{Cell::new(false)};
  static INSTALLED:Cell<bool>=const{Cell::new(false)};
  static RESTART:Cell<u32>=const{Cell::new(0)};
 }
@@ -41,6 +42,9 @@ pub fn install(cc: &eframe::CreationContext<'_>) {
         return;
     };
     let h = HWND(win.hwnd.get() as *mut _);
+    install_window(h);
+}
+fn install_window(h: HWND) {
     // 此处和销毁通知都在窗口所属线程，不向系统传递 Rust 对象指针。
     unsafe {
         RESTART.set(RegisterWindowMessageW(w!("TaskbarCreated")));
@@ -52,7 +56,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) {
 pub fn available() -> bool {
     INSTALLED.get()
 }
-pub fn minimize(enable: bool) {
+pub fn hide_on_close(enable: bool) {
     HIDE.set(enable)
 }
 fn restore(h: HWND) {
@@ -61,8 +65,11 @@ fn restore(h: HWND) {
         let _ = SetForegroundWindow(h);
     }
 }
-fn should_hide(command: usize) -> bool {
-    (command as u32 & 0xfff0) == SC_MINIMIZE && HIDE.get() && available()
+fn should_hide(msg: u32, command: usize) -> bool {
+    (msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (command as u32 & 0xfff0) == SC_CLOSE))
+        && HIDE.get()
+        && available()
+        && !EXITING.get()
 }
 
 fn dispatch(command: i32, show: impl FnOnce(), close: impl FnOnce()) {
@@ -76,6 +83,10 @@ fn dispatch(command: i32, show: impl FnOnce(), close: impl FnOnce()) {
         close();
     }
 }
+fn request_exit(h: HWND) {
+    // 显式退出必须绕过关闭到托盘，等 eframe 正常清理工作线程和配置。
+    EXITING.set(unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok());
+}
 fn menu(h: HWND) {
     // 菜单只在回调内使用，关闭后立即释放。
     unsafe {
@@ -88,13 +99,7 @@ fn menu(h: HWND) {
             let _ = SetForegroundWindow(h);
             let command =
                 TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0;
-            dispatch(
-                command,
-                || restore(h),
-                || {
-                    let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                },
-            );
+            dispatch(command, || restore(h), || request_exit(h));
         }
         let _ = DestroyMenu(m);
     }
@@ -120,7 +125,7 @@ unsafe extern "system" fn callback(
             }
             return LRESULT(0);
         }
-        if msg == WM_SYSCOMMAND && should_hide(w.0) {
+        if should_hide(msg, w.0) {
             let _ = ShowWindow(h, SW_HIDE);
             return LRESULT(0);
         }
@@ -134,6 +139,8 @@ unsafe extern "system" fn callback(
             notify(h, NIM_DELETE);
             let _ = RemoveWindowSubclass(h, Some(callback), id);
             INSTALLED.set(false);
+            EXITING.set(false);
+            HIDE.set(false);
         }
         DefSubclassProc(h, msg, w, l)
     }
@@ -144,15 +151,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn minimize_only_when_restore_is_available() {
-        let cmd = SC_MINIMIZE as usize;
-        minimize(true);
-        assert!(!should_hide(cmd));
+    #[ignore = "需要交互式 Windows 桌面及系统托盘"]
+    fn native_window_lifecycle() {
+        // 使用独立窗口验证真正的窗口消息，不向其他程序发送输入。
+        unsafe {
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Pulse 托盘测试"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                280,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            install_window(h);
+            assert!(available());
+            hide_on_close(true);
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            SendMessageW(
+                h,
+                WM_SYSCOMMAND,
+                Some(WPARAM(SC_MINIMIZE as usize)),
+                Some(LPARAM(0)),
+            );
+            assert!(IsWindowVisible(h).as_bool() && IsIconic(h).as_bool());
+            let _ = ShowWindow(h, SW_RESTORE);
+            SendMessageW(
+                h,
+                WM_SYSCOMMAND,
+                Some(WPARAM(SC_CLOSE as usize)),
+                Some(LPARAM(0)),
+            );
+            assert!(IsWindow(Some(h)).as_bool() && !IsWindowVisible(h).as_bool());
+            SendMessageW(
+                h,
+                CALLBACK,
+                Some(WPARAM(1)),
+                Some(LPARAM(WM_LBUTTONUP as isize)),
+            );
+            assert!(IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool());
+            SendMessageW(h, WM_CLOSE, None, None);
+            assert!(!IsWindowVisible(h).as_bool());
+            request_exit(h);
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, Some(h), WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool());
+            DispatchMessageW(&msg);
+            assert!(!IsWindow(Some(h)).as_bool() && !available());
+        }
+    }
+
+    #[test]
+    fn close_hides_only_when_recoverable_and_not_exiting() {
+        hide_on_close(true);
+        assert!(!should_hide(WM_CLOSE, 0));
         INSTALLED.set(true);
-        assert!(should_hide(cmd | 1));
-        assert!(!should_hide(SC_CLOSE as usize));
-        minimize(false);
-        assert!(!should_hide(cmd));
+        assert!(should_hide(WM_CLOSE, 0));
+        assert!(should_hide(WM_SYSCOMMAND, SC_CLOSE as usize | 1));
+        assert!(!should_hide(WM_SYSCOMMAND, SC_MINIMIZE as usize));
+        assert!(!should_hide(WM_QUERYENDSESSION, 0));
+        EXITING.set(true);
+        assert!(!should_hide(WM_CLOSE, 0));
+        EXITING.set(false);
+        hide_on_close(false);
+        assert!(!should_hide(WM_CLOSE, 0));
+        assert!(!should_hide(WM_SYSCOMMAND, SC_MINIMIZE as usize));
         INSTALLED.set(false);
     }
 

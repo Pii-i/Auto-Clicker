@@ -37,6 +37,7 @@ pub fn alert(message: &str) {
 use crate::workspace::{Workspace, hotkey};
 pub mod capture;
 pub mod hooks;
+pub mod startup;
 pub mod targets;
 pub mod timer;
 pub mod tray;
