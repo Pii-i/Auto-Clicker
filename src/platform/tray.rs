@@ -19,39 +19,8 @@ thread_local! {
 
 // 主窗口和通知区共用高对比度的蓝底白色脉冲波形。
 pub fn icon() -> eframe::egui::IconData {
-    let mut rgba = vec![0; 32 * 32 * 4];
-    let points = [
-        (3, 16),
-        (8, 16),
-        (12, 7),
-        (18, 25),
-        (22, 13),
-        (25, 16),
-        (28, 16),
-    ];
-    for y in 0..32_i32 {
-        for x in 0..32_i32 {
-            let dx = x - x.clamp(6, 25);
-            let dy = y - y.clamp(6, 25);
-            if dx * dx + dy * dy > 36 {
-                continue;
-            }
-            let line = points.windows(2).any(|p| {
-                let (u, v) = (x - p[0].0, y - p[0].1);
-                let (a, b) = (p[1].0 - p[0].0, p[1].1 - p[0].1);
-                let t = ((a * u + b * v) as f32 / (a * a + b * b) as f32).clamp(0., 1.);
-                (u as f32 - t * a as f32).powi(2) + (v as f32 - t * b as f32).powi(2) <= 3.25
-            });
-            let offset = ((y * 32 + x) * 4) as usize;
-            rgba[offset..offset + 4].copy_from_slice(if line {
-                &[255, 255, 255, 255]
-            } else {
-                &[26, 105, 235, 255]
-            });
-        }
-    }
     eframe::egui::IconData {
-        rgba,
+        rgba: include_bytes!(concat!(env!("OUT_DIR"), "/pulse.rgba")).to_vec(),
         width: 32,
         height: 32,
     }
