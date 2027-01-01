@@ -14,14 +14,18 @@ const DARK: C = C::from_rgb(16, 20, 29);
 const PANEL: C = C::from_rgb(27, 34, 47);
 const RED: C = C::from_rgb(255, 142, 152);
 pub fn open() -> eframe::Result {
+    if tray::restore_existing() {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(tray::icon())
             .with_inner_size([982., 692.])
             .with_min_inner_size([936., 674.]),
         ..Default::default()
     };
     eframe::run_native(
-        "Pulse  ·  键鼠连点",
+        tray::TITLE,
         options,
         Box::new(|cc| {
             let ctx = &cc.egui_ctx;
@@ -393,7 +397,7 @@ impl eframe::App for App {
                     }
                     if tray::available() {
                         ui.checkbox(&mut self.cfg.minimize_to_tray, "关闭到托盘")
-                            .on_hover_text("点击 × 隐藏到系统托盘，点击 − 最小化到任务栏。右键托盘图标可退出。");
+                            .on_hover_text("点击 × 隐藏到蓝色波形图标，点击 − 最小化到任务栏。找不到托盘图标时可重新打开 Pulse 恢复窗口。");
                         tray::hide_on_close(self.cfg.minimize_to_tray);
                     } else {
                         label(ui, "托盘不可用")

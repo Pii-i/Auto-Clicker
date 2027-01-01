@@ -6,7 +6,7 @@ use windows::{
     core::{BOOL, PWSTR},
 };
 
-fn image(pid: u32) -> Option<String> {
+pub(super) fn image(pid: u32) -> Option<String> {
     let mut path = [0u16; 1024];
     let mut n = path.len() as u32;
     // 仅查询可执行文件路径，成功打开的句柄在任何返回路径上均关闭。
