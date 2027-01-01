@@ -138,6 +138,7 @@ struct Active {
     window: Target,
     clicks: Clicks,
     focus_pause: bool,
+    confirm_until: Option<Duration>,
 }
 impl Active {
     fn cleanup(&mut self, now: Duration) -> Result<(), pulse::input::SendError> {
@@ -251,7 +252,13 @@ fn run(
     let result = (|| {
         loop {
             let active = !global && runs.iter().flatten().any(|a| !a.focus_pause);
-            let stopped = wait_for_stop(&rx, delay, timer.as_ref().filter(|_| active));
+            let stopped = wait_for_stop(
+                &rx,
+                delay,
+                timer
+                    .as_ref()
+                    .filter(|_| active || hooks::wake_handle().is_some()),
+            );
             if stopped || crate::platform::tray::STOP.load(std::sync::atomic::Ordering::Acquire) {
                 return "已全部停止，热键已释放".into();
             }
@@ -347,6 +354,9 @@ fn run(
                             window,
                             clicks,
                             focus_pause: false,
+                            confirm_until: entry
+                                .while_held
+                                .then_some(now + Duration::from_millis(20)),
                         });
                     }
                 }
@@ -371,8 +381,16 @@ fn run(
                 let row = &mut status.rows[i];
                 row.cps = a.rate.measure(now, false);
                 row.countdown = a.clicks.startup_left(now);
-                let plan = cfg.tasks[i].plan;
-                let released = cfg.tasks[i].while_held && !hooks::pressed(cfg.tasks[i].toggle.key);
+                let plan = cfg.tasks[i].timing();
+                // 低级钩子可在系统异步键状态更新前唤醒调度器。尚未确认时暂缓输出。
+                let trigger = cfg.tasks[i].toggle.key;
+                let released = cfg.tasks[i].while_held && !hooks::pressed(trigger);
+                if released && hooks::physical(trigger) && a.confirm_until.is_some_and(|t| now < t)
+                {
+                    delay = delay.min(Duration::from_millis(1));
+                    continue;
+                }
+                a.confirm_until = None;
                 if released || !a.window.alive() {
                     if let Err(e) = a.cleanup(now) {
                         return e.to_string();
@@ -497,6 +515,10 @@ fn run(
                     } else {
                         e.to_string()
                     };
+                }
+                if cfg.tasks[i].game_active() {
+                    a.clicks
+                        .keep_state_until(clock.now() + Duration::from_millis(25));
                 }
                 if a.clicks.held() {
                     held.insert(plan.button);

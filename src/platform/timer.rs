@@ -20,11 +20,13 @@ impl Timer {
     pub fn wait(&self, delay: Duration) -> bool {
         // 负值为相对时间，单位 100 ns。上层每次最多等待 10 ms。
         let due = -(delay.as_nanos().div_ceil(100) as i64);
+        let wake = super::hooks::wake_handle();
+        let handles = [self.0, wake.unwrap_or_default()];
         // 句柄在整个等待期间有效。热键与低级钩子消息可提前唤醒线程。
         unsafe {
             SetWaitableTimer(self.0, &due, 0, None, None, false).is_ok()
                 && MsgWaitForMultipleObjectsEx(
-                    Some(&[self.0]),
+                    Some(&handles[..1 + usize::from(wake.is_some())]),
                     20,
                     QS_HOTKEY | QS_SENDMESSAGE,
                     MWMO_INPUTAVAILABLE,

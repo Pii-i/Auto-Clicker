@@ -3,8 +3,14 @@ use super::*;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    sync::{Arc, Mutex, mpsc},
+    thread::{self, JoinHandle},
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::{
+    LibraryLoader::GetModuleHandleW,
+    Threading::{CreateEventW, SetEvent},
+};
 
 #[derive(Default)]
 struct Edges {
@@ -37,9 +43,52 @@ impl Edges {
         }
     }
 }
-thread_local! {static STATE:RefCell<Edges>=RefCell::default();}
+// 安装线程和调度线程共享状态，绝不持锁调用 SendInput 或下一个钩子。
+struct Signal(OwnedHandle);
+impl Signal {
+    fn new() -> Result<Self, String> {
+        let h = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
+        // 创建后由 OwnedHandle 独占，所有等待结束后随 Arc 关闭。
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(h.0) }))
+    }
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+    fn notify(&self) {
+        unsafe {
+            let _ = SetEvent(self.handle());
+        }
+    }
+}
+struct Shared {
+    edges: Mutex<Edges>,
+    wake: Signal,
+    stop: Signal,
+}
+impl Shared {
+    fn edges(&self) -> std::sync::MutexGuard<'_, Edges> {
+        self.edges.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn record(&self, k: u32, down: bool) {
+        let mut state = self.edges();
+        if !state.watched.contains(&k) || state.down.contains(&k) == down {
+            return;
+        }
+        state.edge(k, down);
+        drop(state);
+        self.wake.notify();
+    }
+}
+thread_local! {static STATE:RefCell<Option<Arc<Shared>>>=const{RefCell::new(None)};}
 fn edge(k: u32, down: bool) {
-    STATE.with_borrow_mut(|s| s.edge(k, down))
+    STATE.with_borrow(|s| {
+        if let Some(s) = s {
+            s.record(k, down)
+        }
+    })
+}
+pub fn wake_handle() -> Option<HANDLE> {
+    STATE.with_borrow(|s| s.as_ref().map(|s| s.wake.handle()))
 }
 pub fn vk(k: Key) -> u32 {
     match k {
@@ -52,14 +101,17 @@ pub fn vk(k: Key) -> u32 {
     }
 }
 pub fn physical(k: Key) -> bool {
-    STATE.with_borrow(|s| s.down.contains(&vk(k)))
+    STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.edges().down.contains(&vk(k))))
 }
 pub fn pressed(k: Key) -> bool {
     // 系统按键状态作为丢失松开事件时的额外停止条件。
     physical(k) && unsafe { GetAsyncKeyState(vk(k) as i32) < 0 }
 }
 pub fn drain() -> Vec<Control> {
-    STATE.with_borrow_mut(|s| std::mem::take(&mut s.pending))
+    STATE.with_borrow(|s| {
+        s.as_ref()
+            .map_or_else(Vec::new, |s| std::mem::take(&mut s.edges().pending))
+    })
 }
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     // 非负回调码时系统提供的结构仅在回调期间有效。
@@ -107,7 +159,8 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         CallNextHookEx(None, code, w, l)
     }
 }
-pub struct Hooks(Vec<HHOOK>);
+pub struct Hooks(Option<(JoinHandle<()>, Arc<Shared>)>);
+struct Installed(Vec<HHOOK>);
 impl Hooks {
     pub fn install(cfg: &Workspace, only: Option<usize>) -> Result<Self, String> {
         let mut state = Edges::default();
@@ -123,14 +176,82 @@ impl Hooks {
             if t.actions.is_some() {
                 let program = crate::sequence::Program::compile(cfg, t.id)?;
                 state.watched.extend(program.keys.into_iter().map(vk));
-            } else if t.plan.hold_ms > 0 {
+            } else if t.timing().hold_ms > 0 {
                 state.watched.insert(vk(t.plan.button));
             }
         }
-        let mut hooks = Self(vec![]);
+        if state.watched.is_empty() {
+            return Ok(Self(None));
+        }
         let keyboard_needed = state.watched.iter().any(|k| *k > 6);
         let mouse_needed = state.watched.iter().any(|k| *k <= 6);
-        STATE.with_borrow_mut(|s| *s = state);
+        let shared = Arc::new(Shared {
+            edges: Mutex::new(state),
+            wake: Signal::new()?,
+            stop: Signal::new()?,
+        });
+        let worker = shared.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("pulse-hooks".into())
+            .spawn(move || {
+                STATE.with_borrow_mut(|s| *s = Some(worker.clone()));
+                let _installed = match Installed::new(keyboard_needed, mouse_needed) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                if tx.send(Ok(())).is_err() {
+                    return;
+                }
+                let mut msg = MSG::default();
+                // 低级钩子依赖安装线程泵消息，退出使用独立事件。
+                unsafe {
+                    loop {
+                        let result = MsgWaitForMultipleObjectsEx(
+                            Some(&[worker.stop.handle()]),
+                            u32::MAX,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                        if result == WAIT_OBJECT_0 || result == WAIT_FAILED {
+                            break;
+                        }
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            if msg.message == WM_QUIT {
+                                return;
+                            }
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = rx.recv().unwrap_or_else(|_| Err("监听线程启动失败".into())) {
+            let _ = thread.join();
+            return Err(e);
+        }
+        STATE.with_borrow_mut(|s| *s = Some(shared.clone()));
+        Ok(Self(Some((thread, shared))))
+    }
+    pub fn failed(&self) -> bool {
+        self.0.as_ref().is_some_and(|(t, _)| t.is_finished())
+    }
+}
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        if let Some((thread, shared)) = self.0.take() {
+            shared.stop.notify();
+            let _ = thread.join();
+            STATE.take();
+        }
+    }
+}
+impl Installed {
+    fn new(keyboard_needed: bool, mouse_needed: bool) -> Result<Self, String> {
+        let mut hooks = Self(vec![]);
         // 回调在安装线程的消息循环内运行，函数地址在进程生命周期内有效。
         unsafe {
             let module = GetModuleHandleW(None).map_err(|e| e.to_string())?;
@@ -150,14 +271,13 @@ impl Hooks {
         Ok(hooks)
     }
 }
-impl Drop for Hooks {
+impl Drop for Installed {
     fn drop(&mut self) {
         for h in self.0.drain(..) {
             unsafe {
                 let _ = UnhookWindowsHookEx(h);
             }
         }
-        STATE.with_borrow_mut(|s| *s = Edges::default());
     }
 }
 #[cfg(test)]
@@ -184,6 +304,51 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn cross_thread_state_wake_and_release() {
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        let mut edges = Edges::default();
+        edges.watched.extend([1, 6]);
+        edges.triggers.insert(6, (3, true));
+        let shared = Arc::new(Shared {
+            edges: Mutex::new(edges),
+            wake: Signal::new().unwrap(),
+            stop: Signal::new().unwrap(),
+        });
+        STATE.set(Some(shared.clone()));
+        for down in [true, false] {
+            let sender = shared.clone();
+            thread::spawn(move || {
+                sender.record(1, down);
+                sender.record(6, down);
+                sender.record(6, down);
+            })
+            .join()
+            .unwrap();
+            assert_eq!(
+                unsafe { WaitForSingleObject(wake_handle().unwrap(), 100) },
+                WAIT_OBJECT_0
+            );
+            assert_eq!(physical(Key::Left), down);
+            assert_eq!(physical(Key::Side2), down);
+            assert!(matches!(
+                (down, drain().as_slice()),
+                (true, [Control::Toggle(3)]) | (false, [Control::Release(3)])
+            ));
+            assert!(drain().is_empty());
+        }
+        STATE.take();
+    }
+    #[test]
+    fn overflow_requests_stop_before_further_edges() {
+        let mut state = Edges::default();
+        state.watched.insert(6);
+        state.triggers.insert(6, (1, true));
+        for i in 0..65 {
+            state.edge(6, i % 2 == 0);
+        }
+        assert!(matches!(state.pending.as_slice(), [Control::Stop]));
     }
     #[test]
     fn filters_repeat_and_releases() {

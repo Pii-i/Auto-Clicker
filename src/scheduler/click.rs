@@ -96,6 +96,14 @@ impl Clicks {
             self.next = now;
         }
     }
+    /// 系统发送或调度过慢时，仍为状态采样保留可见时间。停止、暂停和超时优先。
+    pub fn keep_state_until(&mut self, until: Duration) {
+        if self.held {
+            self.up_at = self.up_at.max(until);
+        } else {
+            self.next = self.next.max(until);
+        }
+    }
     pub fn held(&self) -> bool {
         self.held
     }

@@ -70,7 +70,7 @@ impl Builder<'_> {
             }
             self.list(list, depth)?;
         } else {
-            self.tap(entry.plan.button, entry.plan.hold_ms.into())?;
+            self.tap(entry.plan.button, entry.timing().hold_ms.into())?;
         }
         self.stack.pop();
         Ok(())

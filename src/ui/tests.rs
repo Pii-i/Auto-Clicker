@@ -262,3 +262,14 @@ fn e14_applied_macro_survives_restart() {
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn game_mode_switch() {
+    let mut s = Screen::new();
+    s.app.cfg.tasks[0].plan.interval_ms = 10;
+    s.click("游戏兼容模式");
+    assert_eq!(s.app.cfg.tasks[0].timing().interval_ms, 80);
+    s.pos("40 ms · 分开发送按下和松开");
+    s.click("游戏兼容模式");
+    assert_eq!(s.app.cfg.tasks[0].timing().interval_ms, 10);
+}

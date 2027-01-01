@@ -99,7 +99,9 @@ impl Hotkeys {
                 return vec![Control::Stop];
             }
         }
-        let _keep_hooks = &self.1;
+        if self.1.failed() {
+            return vec![Control::Stop];
+        }
         actions.extend(hooks::drain());
         actions
     }

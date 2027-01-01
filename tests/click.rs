@@ -95,3 +95,37 @@ fn limits() {
         assert!(Clicks::new(plan, ms(0)).is_none());
     }
 }
+
+#[test]
+fn delayed_game_edges_preserve_gap_but_pause_releases_now() {
+    let mut input = MockInput::default();
+    let mut run = Clicks::new(
+        Plan {
+            hold_ms: 40,
+            interval_ms: 80,
+            ..Plan::default()
+        },
+        ms(0),
+    )
+    .unwrap();
+    run.tick(ms(0), &mut input).unwrap();
+    run.keep_state_until(ms(60));
+    run.tick(ms(40), &mut input).unwrap();
+    assert!(run.held());
+    run.tick(ms(75), &mut input).unwrap();
+    run.keep_state_until(ms(100));
+    run.tick(ms(80), &mut input).unwrap();
+    assert!(!run.held());
+    run.tick(ms(100), &mut input).unwrap();
+    run.keep_state_until(ms(150));
+    run.pause(ms(101), &mut input).unwrap();
+    assert!(!run.held());
+    assert_eq!(
+        input
+            .events
+            .iter()
+            .map(|e| e.0.as_millis())
+            .collect::<Vec<_>>(),
+        [0, 75, 100, 101]
+    );
+}

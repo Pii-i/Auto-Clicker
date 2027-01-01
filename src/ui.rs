@@ -528,7 +528,7 @@ impl eframe::App for App {
                                         } else {
                                             format!(
                                                 "计划 {:.2} 次 / 秒",
-                                                1000.0 / task.plan.interval_ms as f64
+                                                1000.0 / task.timing().interval_ms as f64
                                             )
                                         },
                                     );
@@ -667,21 +667,54 @@ impl eframe::App for App {
                                                     ui,
                                                     &format!(
                                                         "约 {:.2} 次 / 秒",
-                                                        1000. / plan.interval_ms as f64
+                                                        1000.
+                                                            / crate::workspace::mouse_timing(
+                                                                *plan,
+                                                                task.game_mode
+                                                            )
+                                                            .interval_ms
+                                                                as f64
                                                     ),
                                                 );
                                             }
                                         });
                                         ui.end_row();
                                         if task.actions.is_none() {
+                                            if !matches!(plan.button, Key::Keyboard(_)) {
+                                                label(ui, "鼠标模式");
+                                                ui.horizontal(|ui| {
+                                                    ui.checkbox(
+                                                        &mut task.game_mode,
+                                                        "游戏兼容模式",
+                                                    );
+                                                    if task.game_mode {
+                                                        label(
+                                                            ui,
+                                                            &format!(
+                                                                "实际间隔 {} ms（最低 80 ms）",
+                                                                crate::workspace::game_interval(
+                                                                    plan.interval_ms
+                                                                )
+                                                            ),
+                                                        );
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            }
                                             label(ui, "按下时长");
                                             ui.horizontal(|ui| {
-                                                ui.add(
-                                                    egui::DragValue::new(&mut plan.hold_ms)
-                                                        .range(0..=59999)
-                                                        .suffix(" ms"),
-                                                );
-                                                label(ui, "0 表示即时松开，时长须小于间隔");
+                                                if task.game_mode
+                                                    && !matches!(plan.button, Key::Keyboard(_))
+                                                {
+                                                    label(ui, "40 ms · 分开发送按下和松开");
+                                                } else {
+                                                    ui.add(
+                                                        egui::DragValue::new(&mut plan.hold_ms)
+                                                            .range(0..=59999)
+                                                            .suffix(" ms"),
+                                                    );
+                                                    label(ui, "0 表示即时松开，时长须小于间隔");
+                                                }
                                             });
                                             ui.end_row();
                                         }

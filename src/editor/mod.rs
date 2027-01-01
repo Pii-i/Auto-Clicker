@@ -66,7 +66,7 @@ impl Editor {
                 id: 1,
                 op: Op::Tap {
                     key: task.plan.button,
-                    hold_ms: u64::from(task.plan.hold_ms.max(1)),
+                    hold_ms: u64::from(task.timing().hold_ms.max(1)),
                 },
             }]
         });

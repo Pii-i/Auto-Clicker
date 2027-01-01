@@ -42,15 +42,33 @@ pub struct Entry {
     pub delay_ms: Option<u32>,
     #[serde(default)]
     pub while_held: bool,
+    #[serde(default)]
+    pub game_mode: bool,
     pub name: String,
     pub plan: Plan,
     pub toggle: Hotkey,
 }
+pub fn game_interval(ms: u32) -> u32 {
+    ms.max(80)
+}
+const GAME_HOLD_MS: u32 = 40;
+pub fn mouse_timing(mut plan: Plan, game_mode: bool) -> Plan {
+    if game_mode && !matches!(plan.button, Key::Keyboard(_)) {
+        plan.interval_ms = game_interval(plan.interval_ms);
+        plan.hold_ms = GAME_HOLD_MS;
+    }
+    plan
+}
 impl Entry {
+    pub fn game_active(&self) -> bool {
+        self.game_mode && self.actions.is_none() && !matches!(self.plan.button, Key::Keyboard(_))
+    }
     pub fn timing(&self) -> Plan {
         let mut plan = self.plan;
         if self.actions.is_some() {
             plan.hold_ms = 0
+        } else {
+            plan = mouse_timing(plan, self.game_mode);
         }
         plan
     }
@@ -80,6 +98,7 @@ impl Default for Workspace {
                 target: None,
                 delay_ms: None,
                 while_held: false,
+                game_mode: false,
                 name: "任务 1".into(),
                 plan: Plan::default(),
                 toggle: Hotkey {
@@ -173,6 +192,7 @@ impl Workspace {
             target: None,
             delay_ms: None,
             while_held: false,
+            game_mode: false,
             name: format!("任务 {}", self.tasks.len() + 1),
             plan: Plan::default(),
             toggle: Hotkey {
@@ -240,7 +260,7 @@ impl Workspace {
             }) {
                 return Err("窗口绑定无效，请重新选择".into());
             }
-            if t.actions.is_none() && t.plan.hold_ms >= t.plan.interval_ms {
+            if t.actions.is_none() && !t.game_active() && t.plan.hold_ms >= t.plan.interval_ms {
                 return Err(format!("{} 的按下时长须小于执行间隔", t.name));
             }
             if t.while_held && !t.toggle.modifiers.is_empty() {
@@ -248,6 +268,7 @@ impl Workspace {
             }
             if t.name.trim().is_empty()
                 || t.name.chars().count() > 30
+                || !(10..=60000).contains(&t.plan.interval_ms)
                 || Clicks::new(t.timing(), Duration::ZERO).is_none()
                 || t.plan.count.is_some_and(|n| n > 1_000_000)
             {
@@ -395,5 +416,47 @@ mod tests {
             fs::remove_file(f.unwrap().path()).unwrap()
         }
         fs::remove_dir(d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod game_tests {
+    use super::*;
+    #[test]
+    fn legacy_game_toggle_roundtrip() {
+        let mut json = serde_json::to_value(Workspace::default()).unwrap();
+        json["tasks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("game_mode");
+        let mut w: Workspace = serde_json::from_value(json).unwrap();
+        let t = &mut w.tasks[0];
+        assert!(!t.game_mode);
+        t.plan.interval_ms = 10;
+        t.plan.hold_ms = 3;
+        t.game_mode = true;
+        assert_eq!((t.timing().interval_ms, t.timing().hold_ms), (80, 40));
+        let mut restored: Workspace =
+            serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored, w);
+        let t = &mut restored.tasks[0];
+        t.game_mode = false;
+        assert_eq!((t.timing().interval_ms, t.timing().hold_ms), (10, 3));
+    }
+    #[test]
+    fn compatibility_only_for_simple_mouse() {
+        let mut w = Workspace::default();
+        let t = &mut w.tasks[0];
+        t.game_mode = true;
+        for k in [Key::Left, Key::Right, Key::Middle, Key::Side1, Key::Side2] {
+            t.plan.button = k;
+            assert_eq!((t.timing().interval_ms, t.timing().hold_ms), (100, 40));
+        }
+        t.plan.button = Key::Keyboard(65);
+        assert_eq!(t.timing(), t.plan);
+        t.plan.button = Key::Left;
+        t.actions = Some(vec![]);
+        assert_eq!(t.timing(), t.plan);
     }
 }
