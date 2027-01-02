@@ -515,25 +515,17 @@ pub fn feedback_progress(ui: &Ui, at: Instant, live: bool) -> f32 {
     (step - 1) as f32 * 0.5
 }
 
-pub fn brand(ui: &mut Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(29., 29.), egui::Sense::hover());
-    let p = ui.painter();
-    p.rect(r, 15, GOLD, Stroke::new(2., INK), egui::StrokeKind::Inside);
-    p.line(
-        [
-            (-10., 0.),
-            (-6., 0.),
-            (-3., -7.),
-            (1., 7.),
-            (5., -3.),
-            (7., 0.),
-            (10., 0.),
-        ]
-        .into_iter()
-        .map(|(x, y)| r.center() + vec2(x, y))
-        .collect(),
-        Stroke::new(2.2, INK),
-    );
+pub fn brand(ui: &mut Ui, logo: &mut Option<egui::TextureHandle>) {
+    let texture = logo.get_or_insert_with(|| {
+        let icon = tray::icon();
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        );
+        ui.ctx()
+            .load_texture("Pulse", pixels, egui::TextureOptions::LINEAR)
+    });
+    ui.image((texture.id(), vec2(32., 32.)));
     ui.label(title(ui, "Pulse", 20.));
 }
 

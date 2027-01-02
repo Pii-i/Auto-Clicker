@@ -1,42 +1,6 @@
-//! 同一套波形绘制窗口、托盘和资源管理器图标。直接生成 MSVC 可链接的 .res。
+//! 从同一个图标源生成窗口、托盘和资源管理器图标。
+mod icon;
 use std::{env, fs, path::PathBuf};
-
-fn draw(size: usize) -> Vec<u8> {
-    let points = [
-        (3, 16),
-        (8, 16),
-        (12, 7),
-        (18, 25),
-        (22, 13),
-        (25, 16),
-        (28, 16),
-    ];
-    let mut rgba = Vec::with_capacity(size * size * 4);
-    for y in 0..size {
-        for x in 0..size {
-            let x = (x as f32 + 0.5) * 32.0 / size as f32;
-            let y = (y as f32 + 0.5) * 32.0 / size as f32;
-            let dx = x - x.clamp(6., 26.);
-            let dy = y - y.clamp(6., 26.);
-            if dx * dx + dy * dy > 36. {
-                rgba.extend([0; 4]);
-                continue;
-            }
-            let line = points.windows(2).any(|p| {
-                let (u, v) = (x - p[0].0 as f32, y - p[0].1 as f32);
-                let (a, b) = ((p[1].0 - p[0].0) as f32, (p[1].1 - p[0].1) as f32);
-                let t = ((a * u + b * v) / (a * a + b * b)).clamp(0., 1.);
-                (u - t * a).powi(2) + (v - t * b).powi(2) <= 3.25
-            });
-            rgba.extend(if line {
-                [255, 255, 255, 255]
-            } else {
-                [26, 105, 235, 255]
-            });
-        }
-    }
-    rgba
-}
 
 fn bitmap(size: usize, rgba: &[u8]) -> Vec<u8> {
     // BITMAPINFOHEADER 后依次是自底向上的 BGRA 和按 32 位对齐的透明掩码。
@@ -72,24 +36,38 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=icon.rs");
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     const SIZES: [usize; 10] = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
+    let mut ico = vec![0, 0, 1, 0, SIZES.len() as u8, 0];
+    let mut images = Vec::new();
     let mut res = Vec::new();
     resource(&mut res, 0, 0, &[]);
-    let mut group = vec![0, 0, 1, 0, SIZES.len() as u8, 0];
+    let mut group = ico.clone();
     for (i, size) in SIZES.into_iter().enumerate() {
-        let rgba = draw(size);
+        let rgba = icon::draw(size);
         if size == 32 {
             fs::write(dir.join("pulse.rgba"), &rgba).unwrap();
         }
         let data = bitmap(size, &rgba);
+        if size <= 32 {
+            fs::write(dir.join(format!("tray-{size}.dib")), &data).unwrap();
+        }
         let id = i as u16 + 1;
         resource(&mut res, 3, id, &data); // RT_ICON
-        // GRPICONDIRENTRY 的宽高为 0 时代表 256 像素。
+        // ICO 和 EXE 图标组共享前 12 字节。ICO 最后写偏移，图标组写资源 ID。
+        let entry_start = group.len();
+        // 宽高字段为 0 时代表 256 像素。
         group.extend([size as u8, size as u8, 0, 0, 1, 0, 32, 0]);
         group.extend((data.len() as u32).to_le_bytes());
+        let offset = 6 + 16 * SIZES.len() + images.len();
+        ico.extend_from_slice(&group[entry_start..]);
+        ico.extend((offset as u32).to_le_bytes());
+        images.extend_from_slice(&data);
         group.extend(id.to_le_bytes());
     }
+    ico.extend(images);
+    fs::write(dir.join("pulse.ico"), ico).unwrap();
     resource(&mut res, 14, 1, &group); // RT_GROUP_ICON
     let path = dir.join("pulse.res");
     fs::write(&path, res).unwrap();

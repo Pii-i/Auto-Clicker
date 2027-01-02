@@ -17,7 +17,7 @@ thread_local! {
  static RESTART:Cell<u32>=const{Cell::new(0)};
 }
 
-// 主窗口和通知区共用高对比度的蓝底白色脉冲波形。
+// 窗口和界面标识共用带透明边缘的琥珀色脉冲徽章。
 pub fn icon() -> eframe::egui::IconData {
     eframe::egui::IconData {
         rgba: include_bytes!(concat!(env!("OUT_DIR"), "/pulse.rgba")).to_vec(),
@@ -27,16 +27,20 @@ pub fn icon() -> eframe::egui::IconData {
 }
 
 fn create_icon() -> windows::core::Result<HICON> {
-    let mut bgra = icon().rgba;
-    let mut mask = [0u8; 32 * 4];
-    for (i, p) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        p.swap(0, 2);
-        if p[3] == 0 {
-            mask[i / 8] |= 0x80 >> (i % 8);
-        }
-    }
-    // 32×32，单色 AND 掩码每行 4 字节，BGRA 每行 128 字节。
-    unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), bgra.as_ptr()) }
+    // 直接取系统对应尺寸的 DIB，保留为小尺寸单独加粗的轮廓。
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    icon_for_size(size)
+}
+
+fn icon_for_size(size: i32) -> windows::core::Result<HICON> {
+    let data: &[u8] = match size {
+        16 => include_bytes!(concat!(env!("OUT_DIR"), "/tray-16.dib")),
+        17..=20 => include_bytes!(concat!(env!("OUT_DIR"), "/tray-20.dib")),
+        21..=24 => include_bytes!(concat!(env!("OUT_DIR"), "/tray-24.dib")),
+        _ => include_bytes!(concat!(env!("OUT_DIR"), "/tray-32.dib")),
+    };
+    // 返回非共享图标，由窗口在 WM_NCDESTROY 时销毁。
+    unsafe { CreateIconFromResourceEx(data, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR) }
 }
 
 /// 只唤回同一路径的隐藏实例，避免在找不到托盘图标时重复启动任务。
@@ -241,6 +245,17 @@ unsafe extern "system" fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_icon_loads_at_common_dpi_scales() {
+        for size in [16, 20, 24, 32, 40, 48] {
+            let icon = icon_for_size(size).unwrap();
+            assert!(!icon.is_invalid());
+            unsafe {
+                DestroyIcon(icon).unwrap();
+            }
+        }
+    }
 
     #[test]
     #[ignore = "需要交互式 Windows 桌面及系统托盘"]

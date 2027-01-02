@@ -39,6 +39,7 @@ pub fn open() -> eframe::Result {
     )
 }
 struct App {
+    logo: Option<egui::TextureHandle>,
     player: Option<crate::sound::Player>,
     sounds: bool,
     leave: Option<bool>,
@@ -188,6 +189,7 @@ impl App {
             }
         });
         Self {
+            logo: None,
             player: None,
             sounds: false,
             leave: None,
@@ -532,7 +534,7 @@ impl eframe::App for App {
 impl App {
     fn header(&mut self, ui: &mut Ui, armed: bool) {
         ui.horizontal(|ui| {
-            brand(ui);
+            brand(ui, &mut self.logo);
 
             let trial = self.editor.as_ref().is_some_and(|e| e.trial().is_some());
 
